@@ -19,13 +19,16 @@ repository = "https://github.com/NETIX-AI-OSS/netix-protocol-core"
 anyhow = "1.0"
 async-trait = "0.1"
 bytes = "1.12"
-chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 crossbeam-channel = "0.5"
 log = "0.4"
 rand = "0.8"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0"
-serde_yaml = "0.9.34"
+# serde_yaml is archived upstream (RUSTSEC-2024-0320); serde_yaml_bw is the maintained
+# fork with the same API, and it uses the maintained unsafe-libyaml-norway parser.
+serde_yaml_bw = "2.5.8"
+# chrono is declared unmaintained (RUSTSEC-2026-0543); jiff is the RustSec-recommended replacement.
+jiff = "1.0"
 tokio = { version = "1.54", features = ["full"] }
 tokio-util = "0.7"
 toml = "0.9"

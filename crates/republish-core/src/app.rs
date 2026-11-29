@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Local, Utc};
 use iced::widget::{checkbox, column, container, pick_list, row, scrollable, text, Space};
 use iced::{window, Alignment, Element, Font, Length, Size, Subscription, Task, Theme};
 
@@ -1483,11 +1482,12 @@ fn window_icon() -> Option<window::Icon> {
 }
 
 fn format_timestamp(timestamp_ms: i64) -> String {
-    DateTime::<Utc>::from_timestamp_millis(timestamp_ms)
+    jiff::Timestamp::from_millisecond(timestamp_ms)
+        .ok()
         .map(|timestamp| {
             timestamp
-                .with_timezone(&Local)
-                .format("%Y-%m-%d %H:%M:%S")
+                .to_zoned_datetime(jiff::tz::TimeZone::system())
+                .strftime("%Y-%m-%d %H:%M:%S")
                 .to_string()
         })
         .unwrap_or_else(|| timestamp_ms.to_string())

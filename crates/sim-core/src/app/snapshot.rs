@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use chrono::Local;
+use jiff::{tz::TimeZone, Timestamp};
 use tokio::sync::Mutex;
 
 use crate::app::metrics::AppMetrics;
@@ -73,8 +73,8 @@ pub async fn build_snapshot(
     log_lines: Vec<String>,
 ) -> AppSnapshot {
     let sim = simulation.lock().await;
-    let now = Local::now();
-    let occupancy = sim.engine.get_occupancy(now);
+    let now = Timestamp::now().to_zoned_datetime(TimeZone::system());
+    let occupancy = sim.engine.get_occupancy(now.clone());
     let outside_temp = sim.engine.get_outside_temp(now);
     let device_count = sim.devices.len();
     let point_count = sim.total_points();

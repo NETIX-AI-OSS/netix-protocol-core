@@ -145,7 +145,7 @@ pub struct DeviceSpec {
 #[derive(Debug)]
 pub enum ConfigError {
     Io(std::io::Error),
-    Yaml(serde_yaml::Error),
+    Yaml(serde_yaml_bw::Error),
     UnknownTemplate(String),
     CountExceedsBlock {
         template: String,
@@ -198,16 +198,16 @@ impl SimulatorConfig {
 
     pub fn load_from_file(path: &str) -> Result<Self, ConfigError> {
         let f = std::fs::File::open(path).map_err(ConfigError::Io)?;
-        let config: SimulatorConfig = serde_yaml::from_reader(f).map_err(ConfigError::Yaml)?;
+        let config: SimulatorConfig = serde_yaml_bw::from_reader(f).map_err(ConfigError::Yaml)?;
         Ok(config)
     }
 
     pub fn load_default_embedded() -> Result<Self, ConfigError> {
-        serde_yaml::from_str(DEFAULT_CONFIG).map_err(ConfigError::Yaml)
+        serde_yaml_bw::from_str(DEFAULT_CONFIG).map_err(ConfigError::Yaml)
     }
 
     pub fn write_config(path: &Path, config: &SimulatorConfig) -> Result<(), ConfigError> {
-        let yaml = serde_yaml::to_string(config).map_err(ConfigError::Yaml)?;
+        let yaml = serde_yaml_bw::to_string(config).map_err(ConfigError::Yaml)?;
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).map_err(ConfigError::Io)?;
@@ -373,7 +373,7 @@ mod tests {
         let io = ConfigError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"));
         assert!(io.to_string().starts_with("io error:"), "{io}");
 
-        let yaml_err = serde_yaml::from_str::<SimulatorConfig>("- not: a mapping").unwrap_err();
+        let yaml_err = serde_yaml_bw::from_str::<SimulatorConfig>("- not: a mapping").unwrap_err();
         assert!(ConfigError::Yaml(yaml_err)
             .to_string()
             .starts_with("yaml error:"));
