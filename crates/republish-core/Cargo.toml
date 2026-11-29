@@ -9,13 +9,13 @@ description = "Protocol-agnostic republisher: MQTT/TLS publishing, worker orches
 default = ["gui"]
 # The iced desktop GUI (`app`/`ui` modules and `run`). Disable for headless
 # consumers (web/daemon builds) to drop the whole windowing dependency tree.
-gui = ["dep:iced", "dep:chrono"]
+gui = ["dep:iced", "dep:jiff"]
 
 [dependencies]
 proto-api = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
-chrono = { workspace = true, optional = true }
+jiff = { workspace = true, optional = true }
 crossbeam-channel = { workspace = true }
 directories = "6.0"
 get_if_addrs = "0.5"

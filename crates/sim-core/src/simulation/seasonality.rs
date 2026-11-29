@@ -1,5 +1,5 @@
 use crate::config::WeeklySchedule;
-use chrono::{DateTime, Datelike, Local, NaiveTime, Timelike};
+use jiff::{civil::Time, civil::Weekday, ZonedDateTime};
 
 pub struct SeasonalityEngine {
     schedule: WeeklySchedule,
@@ -10,9 +10,8 @@ impl SeasonalityEngine {
         Self { schedule }
     }
 
-    pub fn get_occupancy(&self, time: DateTime<Local>) -> f64 {
-        let is_weekend =
-            time.weekday() == chrono::Weekday::Sat || time.weekday() == chrono::Weekday::Sun;
+    pub fn get_occupancy(&self, time: ZonedDateTime) -> f64 {
+        let is_weekend = time.weekday() == Weekday::Saturday || time.weekday() == Weekday::Sunday;
         let day_schedule = if is_weekend {
             &self.schedule.weekend_occupancy
         } else {
@@ -23,7 +22,7 @@ impl SeasonalityEngine {
             return 0.0;
         }
 
-        let current_time_mins = time.hour() * 60 + time.minute();
+        let current_time_mins = time.hour() as u32 * 60 + time.minute() as u32;
 
         // Find the right interval
         let mut prev_val = day_schedule[0].value;
@@ -52,11 +51,14 @@ impl SeasonalityEngine {
     }
 
     fn parse_time_mins(&self, time_str: &str) -> u32 {
-        let nt = NaiveTime::parse_from_str(time_str, "%H:%M").unwrap_or_default();
-        nt.hour() * 60 + nt.minute()
+        // Both chrono and jiff reject "24:00"; the old unwrap_or_default() yielded 00:00, so
+        // unwrap_or(0) keeps the same result for out-of-range times.
+        Time::strptime("%H:%M", time_str)
+            .map(|nt| nt.hour() as u32 * 60 + nt.minute() as u32)
+            .unwrap_or(0)
     }
 
-    pub fn get_outside_temp(&self, time: DateTime<Local>) -> f64 {
+    pub fn get_outside_temp(&self, time: ZonedDateTime) -> f64 {
         // Mock: temp peaks 35C at 14:00, troughs 25C at 4AM (base 30 +/- 5).
         let hour = time.hour() as f64 + (time.minute() as f64 / 60.0);
         let base_temp = 30.0;
@@ -69,7 +71,14 @@ impl SeasonalityEngine {
 mod tests {
     use super::*;
     use crate::config::TimeValue;
-    use chrono::TimeZone;
+    use jiff::{civil::DateTime as CivilDateTime, tz::TimeZone};
+
+    fn local(y: i16, mo: i8, d: i8, h: i8) -> ZonedDateTime {
+        CivilDateTime::new(y, mo, d, h, 0, 0, 0)
+            .unwrap()
+            .to_zoned_datetime(TimeZone::system())
+            .unwrap()
+    }
 
     #[test]
     fn get_outside_temp_peaks_at_2pm() {
@@ -80,7 +89,7 @@ mod tests {
         let engine = SeasonalityEngine::new(schedule);
 
         // 2023-10-18 Wednesday, 14:00 should be peak (35 °C)
-        let peak_time = Local.with_ymd_and_hms(2023, 10, 18, 14, 0, 0).unwrap();
+        let peak_time = local(2023, 10, 18, 14);
         let peak_temp = engine.get_outside_temp(peak_time);
         assert!(
             (peak_temp - 35.0).abs() < 0.01,
@@ -97,7 +106,7 @@ mod tests {
         let engine = SeasonalityEngine::new(schedule);
 
         // cos((4-14)*pi/12)~-0.866 -> ~25.67C (real trough is 2AM, not 4AM).
-        let trough_time = Local.with_ymd_and_hms(2023, 10, 18, 2, 0, 0).unwrap();
+        let trough_time = local(2023, 10, 18, 2);
         let trough_temp = engine.get_outside_temp(trough_time);
         assert!(
             (trough_temp - 25.0).abs() < 0.01,
@@ -115,7 +124,7 @@ mod tests {
 
         // Sweep every hour and confirm the value is in [25, 35].
         for hour in 0u32..24 {
-            let t = Local.with_ymd_and_hms(2023, 10, 18, hour, 0, 0).unwrap();
+            let t = local(2023, 10, 18, hour as i8);
             let temp = engine.get_outside_temp(t);
             assert!(
                 (25.0..=35.0).contains(&temp),
@@ -146,10 +155,10 @@ mod tests {
         let engine = SeasonalityEngine::new(schedule);
 
         // 2023-10-18 is a Wednesday
-        let time_6am = Local.with_ymd_and_hms(2023, 10, 18, 6, 0, 0).unwrap();
+        let time_6am = local(2023, 10, 18, 6);
         assert!((engine.get_occupancy(time_6am) - 0.5).abs() < 0.01);
 
-        let time_12pm = Local.with_ymd_and_hms(2023, 10, 18, 12, 0, 0).unwrap();
+        let time_12pm = local(2023, 10, 18, 12);
         assert_eq!(engine.get_occupancy(time_12pm), 1.0);
     }
 }
