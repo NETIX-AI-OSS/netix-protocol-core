@@ -508,3 +508,37 @@ mod tests {
         assert_eq!(decode(&[0xFFFF, 0xFFFF], "i32", "big").unwrap(), -1.0);
     }
 }
+
+#[cfg(kani)]
+pub(crate) fn decode_for_proofs(regs: &[u16], datatype: &str, word_order: &str) -> Result<f64> {
+    decode(regs, datatype, word_order)
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::decode;
+
+    // FAILS until the next commit: a device answering a 2-register read with 0 registers makes `regs[0]` panic.
+    // 3 registers is one more than any datatype reads; "bcd" takes the unknown-datatype arm; unwind 7 covers the loop.
+    #[kani::proof]
+    #[kani::stub(anyhow::__private::format_err, crate::kani_stubs::format_err)]
+    #[kani::stub(
+        std::backtrace::Backtrace::capture,
+        crate::kani_stubs::backtrace_capture
+    )]
+    #[kani::stub(<std::backtrace::Backtrace as std::fmt::Display>::fmt, crate::kani_stubs::backtrace_fmt)]
+    #[kani::unwind(7)]
+    fn decode_never_panics() {
+        let words: [u16; 3] = kani::any();
+        let len = kani::any_where(|len: &usize| *len <= words.len());
+        let regs = &words[..len];
+        for datatype in ["u16", "i16", "u32", "i32", "f32", "bcd"] {
+            for word_order in ["big", "little"] {
+                let result = decode(regs, datatype, word_order);
+                kani::cover!(result.is_ok());
+                // Dropping an anyhow::Error walks its backtrace frames through a vtable CBMC cannot bound.
+                std::mem::forget(result);
+            }
+        }
+    }
+}

@@ -30,3 +30,6 @@ tokio-modbus = { version = "0.17", default-features = false }
 # Client side of tokio-modbus, used by the serve() integration test.
 tokio-modbus = { version = "0.17", features = ["tcp"] }
 tokio-util = { workspace = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

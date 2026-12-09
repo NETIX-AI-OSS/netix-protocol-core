@@ -441,3 +441,210 @@ mod tests {
         assert!(resolve_property_read(&read, &registry, &sim).is_none());
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    fn device_with_points(count: usize) -> DeviceEntry {
+        DeviceEntry {
+            device_id: kani::any(),
+            name: String::new(),
+            points: (0..count)
+                .map(|instance| PointEntry {
+                    object_type: ObjectType::AnalogInput,
+                    object_type_str: String::new(),
+                    instance: instance as u32,
+                    label: String::new(),
+                    units: 0,
+                })
+                .collect(),
+        }
+    }
+
+    // The array index comes straight from a client's ReadProperty(Multiple) request; devices of 0..=3 points.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn object_list_read_handles_any_array_index() {
+        for count in 0..=3u32 {
+            let device = device_with_points(count as usize);
+            let index: Option<u32> = kani::any();
+            let value = read_device_property(&device, PropertyIdentifier::ObjectList, index);
+            match index {
+                None => assert!(value.is_none()),
+                Some(0) => assert!(
+                    matches!(value, Some(PropertyValue::Unsigned(n)) if n == u64::from(count))
+                ),
+                Some(i) if i <= count => assert!(
+                    matches!(value, Some(PropertyValue::ObjectIdentifier(id)) if id.instance == i - 1)
+                ),
+                Some(_) => assert!(value.is_none()),
+            }
+            kani::cover!(count == 3 && index == Some(3));
+            std::mem::forget(value);
+        }
+    }
+
+    // 12 bytes covers an object identifier, a 4-byte property id and a 4-byte array index with tags.
+    #[kani::proof]
+    #[kani::stub(core::fmt::write, crate::kani_stubs::fmt_write)]
+    #[kani::unwind(13)]
+    fn read_property_request_decode_never_panics() {
+        let buf: [u8; 12] = kani::any();
+        let len = kani::any_where(|len: &usize| *len <= buf.len());
+        let request = ReadPropertyRequest::decode(&buf[..len]);
+        kani::cover!(request.is_ok());
+    }
+
+    // The simulator encodes with encode_property_value_bytes; the republisher decodes with value.rs.
+    #[cfg(feature = "republish")]
+    mod round_trip {
+        use super::*;
+        use crate::republish::value::{decode_object_id, decode_scalar_value, decode_unsigned};
+        use republish_core::TelemetryValue;
+
+        fn encode(value: PropertyValue) -> Vec<u8> {
+            let Some(bytes) = encode_property_value_bytes(&value) else {
+                panic!("encoding failed");
+            };
+            bytes
+        }
+
+        fn decoded_text(value: PropertyValue) -> String {
+            let Ok(TelemetryValue::Text(text)) = decode_scalar_value(&encode(value)) else {
+                panic!("value did not decode to text");
+            };
+            text
+        }
+
+        #[kani::proof]
+        #[kani::unwind(10)]
+        fn real_round_trips() {
+            let real: f32 = kani::any();
+            let Ok(TelemetryValue::Number(number)) =
+                decode_scalar_value(&encode(PropertyValue::Real(real)))
+            else {
+                panic!("Real did not decode to a number");
+            };
+            assert!(
+                number.to_bits() == (real as f64).to_bits() || (real.is_nan() && number.is_nan())
+            );
+        }
+
+        #[kani::proof]
+        #[kani::unwind(10)]
+        fn unsigned_round_trips() {
+            let unsigned: u64 = kani::any();
+            let bytes = encode(PropertyValue::Unsigned(unsigned));
+            assert!(bytes[0] >> 4 == 2);
+            assert!(decode_unsigned(&bytes) == Ok(unsigned));
+        }
+
+        #[kani::proof]
+        #[kani::unwind(10)]
+        fn enumerated_round_trips() {
+            let enumerated: u32 = kani::any();
+            let bytes = encode(PropertyValue::Enumerated(enumerated));
+            assert!(bytes[0] >> 4 == 9);
+            assert!(decode_unsigned(&bytes) == Ok(u64::from(enumerated)));
+        }
+
+        // Rendering the bool as text goes through std's Formatter, which Kani 0.68 cannot model; see FORMAL.md.
+        #[kani::proof]
+        #[kani::unwind(4)]
+        fn boolean_encodes_as_the_tag_the_decoder_reads() {
+            let boolean: bool = kani::any();
+            let bytes = encode(PropertyValue::Boolean(boolean));
+            assert!(bytes[..] == [0x10 | u8::from(boolean)]);
+        }
+
+        #[kani::proof]
+        #[kani::unwind(10)]
+        fn object_identifier_round_trips() {
+            let raw_type = kani::any_where(|raw: &u32| *raw <= 0x3ff);
+            let instance = kani::any_where(|instance: &u32| *instance <= 0x3f_ffff);
+            let id = ObjectIdentifier::new(ObjectType::from(raw_type), instance);
+            let Ok((object_type, decoded_instance)) =
+                decode_object_id(&encode(PropertyValue::ObjectIdentifier(id)))
+            else {
+                panic!("object identifier did not decode");
+            };
+            assert!(object_type.to_raw() == raw_type);
+            assert!(decoded_instance == instance);
+        }
+
+        // The string round trip is proved in two halves that meet at the wire layout
+        // [tag | length, (extended length,) charset 0, text]: one Vec-backed encode plus decode is beyond the budget.
+        fn wire_layout<const N: usize>(text: &[u8; N]) -> ([u8; 7], usize) {
+            let mut frame = [0u8; 7];
+            let header = if N + 1 <= 4 {
+                frame[0] = 0x70 | (N as u8 + 1);
+                1
+            } else {
+                frame[0] = 0x75;
+                frame[1] = N as u8 + 1;
+                2
+            };
+            frame[header + 1..header + 1 + N].copy_from_slice(text);
+            (frame, header + 1 + N)
+        }
+
+        // The encoder copies text bytes verbatim, so ASCII content pins the layout; unwind 8 covers the 7-byte compare.
+        fn character_string_encodes_to_wire_layout<const N: usize>() {
+            let buf: [u8; N] = kani::any();
+            kani::assume(buf.iter().all(u8::is_ascii));
+            let Ok(text) = std::str::from_utf8(&buf) else {
+                panic!("ASCII is UTF-8");
+            };
+            let bytes = encode(PropertyValue::CharacterString(text.to_string()));
+            let (frame, len) = wire_layout(&buf);
+            assert!(bytes[..] == frame[..len]);
+        }
+
+        // The decoder returns exactly the text for any valid UTF-8 and InvalidUtf8 otherwise.
+        fn character_string_decodes_from_wire_layout<const N: usize>() {
+            let buf: [u8; N] = kani::any();
+            let (frame, len) = wire_layout(&buf);
+            let decoded = decode_scalar_value(&frame[..len]);
+            match std::str::from_utf8(&buf) {
+                Ok(_) => {
+                    assert!(
+                        matches!(&decoded, Ok(TelemetryValue::Text(text)) if text.as_bytes() == buf)
+                    )
+                }
+                Err(_) => {
+                    assert!(decoded == Err(crate::republish::value::DecodeError::InvalidUtf8))
+                }
+            }
+            kani::cover!(buf[0] >= 0x80 && decoded.is_ok());
+        }
+
+        // 3 bytes is the longest text in the short form (charset byte + 3 = length code 4).
+        #[kani::proof]
+        #[kani::unwind(8)]
+        fn character_string_3_bytes_encode() {
+            character_string_encodes_to_wire_layout::<3>();
+        }
+
+        #[kani::proof]
+        #[kani::stub(core::fmt::write, crate::kani_stubs::fmt_write)]
+        #[kani::unwind(5)]
+        fn character_string_3_bytes_decode() {
+            character_string_decodes_from_wire_layout::<3>();
+        }
+
+        // 4 bytes is the shortest text that takes the extended length.
+        #[kani::proof]
+        #[kani::unwind(8)]
+        fn character_string_4_bytes_encode() {
+            character_string_encodes_to_wire_layout::<4>();
+        }
+
+        #[kani::proof]
+        #[kani::stub(core::fmt::write, crate::kani_stubs::fmt_write)]
+        #[kani::unwind(6)]
+        fn character_string_4_bytes_decode() {
+            character_string_decodes_from_wire_layout::<4>();
+        }
+    }
+}

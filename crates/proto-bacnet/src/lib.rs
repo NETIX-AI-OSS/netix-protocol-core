@@ -87,6 +87,39 @@ pub fn register_republish(registry: &mut republish_core::RepublishRegistry) {
     registry.register(ID, republish::republish_factory);
 }
 
+// Formatting dispatches through function pointers CBMC cannot bound; harnesses that build text swap these in,
+// so they prove the logic around formatting, not std's formatter (see FORMAL.md).
+#[cfg(kani)]
+mod kani_stubs {
+    pub fn fmt_write(_: &mut dyn std::fmt::Write, _: std::fmt::Arguments<'_>) -> std::fmt::Result {
+        Ok(())
+    }
+
+    pub fn format(_: std::fmt::Arguments<'_>) -> String {
+        String::new()
+    }
+
+    // The where clause makes 'a early-bound, matching Formatter<'a>'s generic count for kani::stub.
+    pub fn pad<'a>(_: &mut std::fmt::Formatter<'a>, _: &str) -> std::fmt::Result
+    where
+        'a: 'a,
+    {
+        Ok(())
+    }
+
+    pub fn pad_integral<'a>(
+        _: &mut std::fmt::Formatter<'a>,
+        _: bool,
+        _: &str,
+        _: &str,
+    ) -> std::fmt::Result
+    where
+        'a: 'a,
+    {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

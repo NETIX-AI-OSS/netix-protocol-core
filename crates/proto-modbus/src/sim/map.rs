@@ -246,3 +246,29 @@ mod tests {
         assert!(map.read_bits(&sim, 0, 1).is_none()); // no bits at all
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::f32_word;
+
+    // The simulator's register pair, read back the way the republisher polls an f32 point.
+    #[cfg(feature = "republish")]
+    #[kani::proof]
+    #[kani::stub(anyhow::__private::format_err, crate::kani_stubs::format_err)]
+    #[kani::stub(
+        std::backtrace::Backtrace::capture,
+        crate::kani_stubs::backtrace_capture
+    )]
+    #[kani::stub(<std::backtrace::Backtrace as std::fmt::Display>::fmt, crate::kani_stubs::backtrace_fmt)]
+    fn f32_registers_round_trip_through_republish_decode() {
+        let value: f64 = kani::any();
+        let point = Some(proto_api::PointValue::Float(value));
+        let words = [f32_word(point.clone(), true), f32_word(point, false)];
+        let decoded = crate::republish::decode_for_proofs(&words, "f32", "big");
+        let expected = value as f32 as f64;
+        assert!(
+            matches!(&decoded, Ok(n) if n.to_bits() == expected.to_bits() || (n.is_nan() && expected.is_nan()))
+        );
+        std::mem::forget(decoded);
+    }
+}

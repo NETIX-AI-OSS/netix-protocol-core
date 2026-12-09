@@ -368,3 +368,55 @@ mod tests {
         assert_eq!(MAX_APDU_LENGTH, 1476);
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    // 20 bytes fits a Forwarded-NPDU header, an NPDU with a short routed address and an APDU byte.
+    #[kani::proof]
+    #[kani::stub(core::fmt::write, crate::kani_stubs::fmt_write)]
+    #[kani::unwind(21)]
+    fn extract_apdu_returns_a_proper_suffix() {
+        let buf: [u8; 20] = kani::any();
+        let len = kani::any_where(|len: &usize| *len <= buf.len());
+        let data = &buf[..len];
+        if let Some(apdu) = extract_apdu(data) {
+            assert!(!apdu.is_empty() && apdu.len() < data.len());
+            assert!(apdu[..] == data[data.len() - apdu.len()..]);
+            kani::cover!(data[1] == 0x04);
+            kani::cover!(data[1] == 0x0A);
+        }
+    }
+
+    // 12 bytes covers every fixed APDU header plus a service choice and payload. The result is
+    // forgotten: Kani 0.68 reports a false invalid free in this enum's drop glue (see FORMAL.md).
+    #[kani::proof]
+    #[kani::stub(core::fmt::write, crate::kani_stubs::fmt_write)]
+    #[kani::unwind(13)]
+    fn apdu_decode_never_panics() {
+        let buf: [u8; 12] = kani::any();
+        let len = kani::any_where(|len: &usize| *len <= buf.len());
+        let apdu = bacnet_rs::app::Apdu::decode(&buf[..len]);
+        kani::cover!(matches!(
+            apdu,
+            Ok(bacnet_rs::app::Apdu::ConfirmedRequest { .. })
+        ));
+        kani::cover!(matches!(
+            apdu,
+            Ok(bacnet_rs::app::Apdu::UnconfirmedRequest { .. })
+        ));
+        std::mem::forget(apdu);
+    }
+
+    // A ranged Who-Is is two context tags of up to 4 bytes each plus tag bytes: 12 bytes covers it.
+    #[kani::proof]
+    #[kani::stub(core::fmt::write, crate::kani_stubs::fmt_write)]
+    #[kani::unwind(13)]
+    fn decode_whois_never_panics() {
+        let buf: [u8; 12] = kani::any();
+        let len = kani::any_where(|len: &usize| *len <= buf.len());
+        let whois = whois_compat::decode_whois(&buf[..len]);
+        kani::cover!(whois.device_instance_range_low_limit.is_some());
+    }
+}

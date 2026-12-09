@@ -857,3 +857,129 @@ mod browse_tests {
         assert!(object_list_truncation_warning(MAX_BROWSE_OBJECTS).is_none());
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::format_bip_mac;
+    use bacnet_transport::bvll::decode_bvll;
+    use bacnet_types::enums::BvlcFunction;
+
+    // Every MAC length 0..=8 (both branches); the unrolled loop keeps each length concrete.
+    #[kani::proof]
+    #[kani::stub(std::fmt::format, crate::kani_stubs::format)]
+    #[kani::unwind(10)]
+    fn format_bip_mac_never_panics() {
+        let buf: [u8; 8] = kani::any();
+        for len in 0..=buf.len() {
+            std::mem::forget(format_bip_mac(&buf[..len]));
+        }
+    }
+
+    // Every received B/IP datagram goes through the vendored decode_bvll first; 16 bytes covers a
+    // Forwarded-NPDU header plus payload. Results are forgotten: Bytes frees through a vtable CBMC cannot bound.
+    #[kani::proof]
+    #[kani::stub(core::fmt::write, crate::kani_stubs::fmt_write)]
+    #[kani::unwind(17)]
+    fn decode_bvll_never_panics() {
+        let buf: [u8; 16] = kani::any();
+        let len = kani::any_where(|len: &usize| *len <= buf.len());
+        let data = &buf[..len];
+        let result = decode_bvll(data);
+        if let Ok(message) = &result {
+            let declared = u16::from_be_bytes([data[2], data[3]]) as usize;
+            let header = if message.function == BvlcFunction::FORWARDED_NPDU {
+                10
+            } else {
+                4
+            };
+            assert!(declared <= data.len());
+            assert!(message.payload[..] == data[header..declared]);
+            kani::cover!(message.originating_ip.is_some());
+        }
+        std::mem::forget(result);
+    }
+
+    // The round trip is proved in two halves that meet at the BVLL wire layout, with a fixed 4-byte NPDU:
+    // a BytesMut encode feeding a decode in one harness is beyond the memory budget.
+    fn wire_layout(
+        function: u8,
+        forwarded: Option<([u8; 4], u16)>,
+        npdu: [u8; 4],
+    ) -> ([u8; 14], usize) {
+        let mut frame = [0u8; 14];
+        let header = if forwarded.is_some() { 10 } else { 4 };
+        frame[0] = 0x81;
+        frame[1] = function;
+        frame[3] = (header + npdu.len()) as u8;
+        if let Some((ip, port)) = forwarded {
+            frame[4..8].copy_from_slice(&ip);
+            frame[8..10].copy_from_slice(&port.to_be_bytes());
+        }
+        frame[header..header + npdu.len()].copy_from_slice(&npdu);
+        (frame, header + npdu.len())
+    }
+
+    fn assert_decodes(function: u8, forwarded: Option<([u8; 4], u16)>) {
+        let npdu: [u8; 4] = kani::any();
+        let (frame, len) = wire_layout(function, forwarded, npdu);
+        let Ok(message) = decode_bvll(&frame[..len]) else {
+            panic!("wire layout did not decode");
+        };
+        assert!(message.function.to_raw() == function);
+        assert!(message.payload[..] == npdu);
+        assert!(message.originating_ip == forwarded.map(|(ip, _)| ip));
+        assert!(message.originating_port == forwarded.map(|(_, port)| port));
+        std::mem::forget(message);
+    }
+
+    #[kani::proof]
+    #[kani::stub(core::fmt::write, crate::kani_stubs::fmt_write)]
+    #[kani::unwind(15)]
+    fn bvll_decodes_wire_layout() {
+        let function = kani::any_where(|raw: &u8| *raw != BvlcFunction::FORWARDED_NPDU.to_raw());
+        assert_decodes(function, None);
+    }
+
+    #[kani::proof]
+    #[kani::stub(core::fmt::write, crate::kani_stubs::fmt_write)]
+    #[kani::unwind(15)]
+    fn bvll_forwarded_decodes_wire_layout() {
+        assert_decodes(BvlcFunction::FORWARDED_NPDU.to_raw(), Some(kani::any()));
+    }
+
+    // BytesMut comes from the bytes dependency the sim feature enables.
+    #[cfg(feature = "sim")]
+    mod encode {
+        use super::wire_layout;
+        use bacnet_transport::bvll::{encode_bvll, encode_bvll_forwarded};
+        use bacnet_types::enums::BvlcFunction;
+        use bytes::BytesMut;
+
+        #[kani::proof]
+        #[kani::stub(std::fmt::format, crate::kani_stubs::format)]
+        #[kani::unwind(15)]
+        fn bvll_encodes_to_wire_layout() {
+            let npdu: [u8; 4] = kani::any();
+            let function: u8 = kani::any();
+            let mut frame = BytesMut::new();
+            assert!(encode_bvll(&mut frame, BvlcFunction::from_raw(function), &npdu).is_ok());
+            let (expected, len) = wire_layout(function, None, npdu);
+            assert!(frame[..] == expected[..len]);
+            std::mem::forget(frame);
+        }
+
+        #[kani::proof]
+        #[kani::stub(std::fmt::format, crate::kani_stubs::format)]
+        #[kani::unwind(15)]
+        fn bvll_forwarded_encodes_to_wire_layout() {
+            let npdu: [u8; 4] = kani::any();
+            let (ip, port): ([u8; 4], u16) = kani::any();
+            let mut frame = BytesMut::new();
+            assert!(encode_bvll_forwarded(&mut frame, ip, port, &npdu).is_ok());
+            let function = BvlcFunction::FORWARDED_NPDU.to_raw();
+            let (expected, len) = wire_layout(function, Some((ip, port)), npdu);
+            assert!(frame[..] == expected[..len]);
+            std::mem::forget(frame);
+        }
+    }
+}
