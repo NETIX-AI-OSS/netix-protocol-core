@@ -464,15 +464,24 @@ fn decode(regs: &[u16], datatype: &str, word_order: &str) -> Result<f64> {
         "u16" => *regs.first().ok_or_else(|| anyhow!("no register"))? as f64,
         "i16" => (*regs.first().ok_or_else(|| anyhow!("no register"))? as i16) as f64,
         "u32" => {
-            let bits = combined(regs[0], *regs.get(1).unwrap_or(&0));
+            let bits = combined(
+                *regs.first().ok_or_else(|| anyhow!("no register"))?,
+                *regs.get(1).unwrap_or(&0),
+            );
             bits as f64
         }
         "i32" => {
-            let bits = combined(regs[0], *regs.get(1).unwrap_or(&0));
+            let bits = combined(
+                *regs.first().ok_or_else(|| anyhow!("no register"))?,
+                *regs.get(1).unwrap_or(&0),
+            );
             (bits as i32) as f64
         }
         "f32" => {
-            let bits = combined(regs[0], *regs.get(1).unwrap_or(&0));
+            let bits = combined(
+                *regs.first().ok_or_else(|| anyhow!("no register"))?,
+                *regs.get(1).unwrap_or(&0),
+            );
             f32::from_bits(bits) as f64
         }
         other => return Err(anyhow!("unknown datatype {other}")),
@@ -482,6 +491,13 @@ fn decode(regs: &[u16], datatype: &str, word_order: &str) -> Result<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_register_response_is_an_error_not_a_panic() {
+        for datatype in ["u32", "i32", "f32"] {
+            assert!(decode(&[], datatype, "big").is_err());
+        }
+    }
 
     #[test]
     fn decode_f32_big_and_little() {
@@ -518,7 +534,7 @@ pub(crate) fn decode_for_proofs(regs: &[u16], datatype: &str, word_order: &str) 
 mod proofs {
     use super::decode;
 
-    // FAILS until the next commit: a device answering a 2-register read with 0 registers makes `regs[0]` panic.
+    // Before the fix, a device answering a 2-register read with 0 registers made `regs[0]` panic here.
     // 3 registers is one more than any datatype reads; "bcd" takes the unknown-datatype arm; unwind 7 covers the loop.
     #[kani::proof]
     #[kani::stub(anyhow::__private::format_err, crate::kani_stubs::format_err)]
