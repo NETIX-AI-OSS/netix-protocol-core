@@ -13,9 +13,11 @@ sim = ["dep:sim-core", "dep:bacnet-rs", "dep:bacnet-services", "dep:bacnet-types
 republish = [
     "dep:republish-core",
     "dep:bacnet-client",
+    "dep:bacnet-encoding",
     "dep:bacnet-services",
     "dep:bacnet-transport",
     "dep:bacnet-types",
+    "dep:bytes",
     "dep:futures-util",
     "dep:serde_json",
 ]
@@ -32,6 +34,7 @@ republish-core = { workspace = true, optional = true }
 
 bacnet-rs = { version = "0.3.2", optional = true }
 bacnet-client = { version = "0.9.0", optional = true }
+bacnet-encoding = { version = "0.9.0", optional = true }
 bacnet-services = { version = "0.9.0", optional = true }
 bacnet-transport = { version = "0.9.0", optional = true }
 bacnet-types = { version = "0.9.0", optional = true }

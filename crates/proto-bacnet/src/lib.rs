@@ -73,6 +73,9 @@ pub fn register_sim(registry: &mut sim_core::SimRegistry) {
 mod republish;
 
 #[cfg(feature = "republish")]
+pub mod fuzz_support;
+
+#[cfg(feature = "republish")]
 pub use republish::test_support;
 
 #[cfg(feature = "republish")]
