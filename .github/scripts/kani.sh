@@ -3,7 +3,7 @@
 # Usage: kani.sh [harness-name-filter]   env: KANI_MAX_RSS_MB (2500), KANI_MAX_SECS (300), KANI_ARGS (extra flags)
 set -uo pipefail
 
-cd "$(dirname "$0")/../.."
+cd "$(dirname "$0")/../.." || exit 1
 max_rss_kb=$(( ${KANI_MAX_RSS_MB:-2500} * 1024 ))
 max_secs=${KANI_MAX_SECS:-300}
 filter=${1:-}
@@ -23,8 +23,10 @@ descendants() {
 kill_tree() {
   local pids
   pids="$(descendants "$1") $1"
+  # shellcheck disable=SC2086 # one argument per PID
   kill -TERM $pids 2>/dev/null
   sleep 1
+  # shellcheck disable=SC2086
   kill -KILL $pids 2>/dev/null
 }
 
@@ -40,6 +42,7 @@ for package in proto-bacnet proto-modbus; do
   for harness in $(harnesses "$package"); do
     [[ -n "$filter" && "$harness" != *"$filter"* ]] && continue
     log=$logs/$package-$harness.log
+    # shellcheck disable=SC2086 # KANI_ARGS holds several flags
     cargo kani -p "$package" --features sim,republish -Z stubbing --harness "$harness" ${KANI_ARGS:-} > "$log" 2>&1 &
     pid=$!
     start=$SECONDS
@@ -68,8 +71,8 @@ for package in proto-bacnet proto-modbus; do
     checked=$(grep -c '^Checking harness' "$log")
     if [[ -n "$over" ]]; then
       result="OVER BUDGET ($over)"
-    elif [[ "$checked" != 1 ]]; then
-      result="ERROR ($checked harnesses matched)"
+    elif (( checked > 1 )); then
+      result="ERROR (filter matched $checked harnesses)"
     elif grep -q 'VERIFICATION:- SUCCESSFUL' "$log"; then
       result=SUCCESSFUL
     elif grep -q 'VERIFICATION:- FAILED' "$log"; then
