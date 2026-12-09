@@ -19,3 +19,24 @@ path = "fuzz_targets/decode_scalar_value.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "decode_npdu_apdu"
+path = "fuzz_targets/decode_npdu_apdu.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_services"
+path = "fuzz_targets/decode_services.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_bvlc"
+path = "fuzz_targets/decode_bvlc.rs"
+test = false
+doc = false
+bench = false
