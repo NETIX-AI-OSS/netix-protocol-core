@@ -1,0 +1,62 @@
+name: fuzz-nightly
+
+on:
+  schedule:
+    # Run nightly at 02:00 UTC for continuous UL 2900 protocol decoder fuzzing.
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds_per_target:
+        description: Max fuzzing duration per target (seconds)
+        required: false
+        default: "180"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: Nightly libFuzzer (${{ matrix.target }})
+    runs-on:
+      group: e2e-worker
+      labels: [build-only]
+    container: rust:1.96.0-bookworm
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - decode_scalar_value
+          - decode_npdu_apdu
+          - decode_services
+          - decode_bvlc
+    steps:
+      - name: Install container build tools
+        run: apt-get update && apt-get install -y --no-install-recommends cmake perl pkg-config
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: dtolnay/rust-toolchain@67ef31d5b988238dd797d409d6f9574278e20537 # nightly
+        with:
+          toolchain: nightly
+          components: llvm-tools-preview
+      - uses: ./.github/actions/clean-workspace
+      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Run cargo fuzz target
+        run: |
+          secs="${{ github.event.inputs.seconds_per_target || '180' }}"
+          cargo +nightly fuzz run "${{ matrix.target }}" --fuzz-dir crates/proto-bacnet/fuzz -- -max_total_time="$secs"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: |
+            crates/proto-bacnet/fuzz/corpus/${{ matrix.target }}
+            crates/proto-bacnet/fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore
+          retention-days: 14
