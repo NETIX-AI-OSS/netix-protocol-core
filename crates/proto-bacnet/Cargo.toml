@@ -64,3 +64,6 @@ required-features = ["republish"]
 [[test]]
 name = "republish_loopback"
 required-features = ["sim", "republish"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

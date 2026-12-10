@@ -343,10 +343,87 @@ mod tests {
     }
 
     #[test]
+    fn object_type_name_handles_every_ten_bit_type() {
+        for raw in 0..=0x3ff {
+            assert!(!object_type_name(ObjectType::from_raw(raw)).is_empty());
+        }
+    }
+
+    #[test]
     fn property_identifier_from_text_raw_numeric() {
         // PropertyIdentifier 85 = PRESENT_VALUE
         let result = property_identifier_from_text("85");
         assert!(result.is_some());
         assert_eq!(result.unwrap(), PropertyIdentifier::PRESENT_VALUE);
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    fn no_name(_: ObjectType) -> String {
+        String::new()
+    }
+
+    // Any outcome decode_character_string can produce; it is proved on its own below.
+    fn any_character_string(_: &[u8]) -> Result<TelemetryValue, DecodeError> {
+        if kani::any() {
+            Ok(TelemetryValue::Text(String::new()))
+        } else {
+            Err(DecodeError::InvalidUtf8)
+        }
+    }
+
+    // 10 bytes holds the longest fixed-size value (Double: tag, extended length, 8 payload bytes).
+    // Text rendering is stubbed (crate::kani_stubs); object_type_name has a unit test over every 10-bit type.
+    #[kani::proof]
+    #[kani::stub(decode_character_string, any_character_string)]
+    #[kani::stub(object_type_name, no_name)]
+    #[kani::stub(core::fmt::write, crate::kani_stubs::fmt_write)]
+    #[kani::stub(std::fmt::format, crate::kani_stubs::format)]
+    #[kani::stub(core::fmt::Formatter::pad, crate::kani_stubs::pad)]
+    #[kani::stub(core::fmt::Formatter::pad_integral, crate::kani_stubs::pad_integral)]
+    #[kani::unwind(11)]
+    fn decode_scalar_value_never_panics() {
+        let buf: [u8; 10] = kani::any();
+        let len = kani::any_where(|len: &usize| *len <= buf.len());
+        let result = decode_scalar_value(&buf[..len]);
+        kani::cover!(matches!(result, Ok(TelemetryValue::Number(_))));
+        kani::cover!(matches!(result, Ok(TelemetryValue::Text(_))));
+        kani::cover!(result == Err(DecodeError::Truncated));
+        std::mem::forget(result);
+    }
+
+    // 6 bytes covers the short form, the extended form, both charset branches and invalid UTF-8.
+    #[kani::proof]
+    #[kani::stub(core::fmt::write, crate::kani_stubs::fmt_write)]
+    #[kani::unwind(7)]
+    fn decode_character_string_never_panics() {
+        let buf: [u8; 6] = kani::any();
+        let len = kani::any_where(|len: &usize| *len <= buf.len());
+        let result = decode_character_string(&buf[..len]);
+        kani::cover!(matches!(&result, Ok(TelemetryValue::Text(text)) if !text.is_empty()));
+        kani::cover!(result == Err(DecodeError::InvalidUtf8));
+        std::mem::forget(result);
+    }
+
+    // 260 bytes admits every one-byte extended length (0..=255) with its full payload.
+    #[kani::proof]
+    fn application_payload_is_the_declared_window() {
+        let buf: [u8; 260] = kani::any();
+        let len = kani::any_where(|len: &usize| *len <= buf.len());
+        let bytes = &buf[..len];
+        if let Ok(payload) = application_payload(bytes) {
+            let length_code = bytes[0] & 0x07;
+            let (offset, declared) = if length_code <= 4 {
+                (1, length_code as usize)
+            } else {
+                (2, bytes[1] as usize)
+            };
+            assert!(payload.len() == declared);
+            assert!(std::ptr::eq(payload.as_ptr(), bytes[offset..].as_ptr()));
+            kani::cover!(declared == 255);
+        }
     }
 }

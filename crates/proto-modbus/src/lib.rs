@@ -57,6 +57,28 @@ pub fn register_republish(registry: &mut republish_core::RepublishRegistry) {
     registry.register(ID, republish::republish_factory);
 }
 
+// Stubs that keep anyhow's error construction tractable; none changes which Result variant is returned.
+#[cfg(kani)]
+mod kani_stubs {
+    // Kani 0.68 cannot compile the macOS std lock path behind backtrace capture and printing (kani#4813);
+    // a disabled backtrace is what an unset RUST_LIB_BACKTRACE gives.
+    pub fn backtrace_capture() -> std::backtrace::Backtrace {
+        std::backtrace::Backtrace::disabled()
+    }
+
+    pub fn backtrace_fmt(
+        _: &std::backtrace::Backtrace,
+        _: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        Ok(())
+    }
+
+    // fmt::write dispatches through function pointers CBMC cannot resolve, so the message text is dropped.
+    pub fn format_err(_: std::fmt::Arguments<'_>) -> anyhow::Error {
+        anyhow::Error::msg("error")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
