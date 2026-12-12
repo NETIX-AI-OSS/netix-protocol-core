@@ -216,8 +216,6 @@ checksum = "59fe4d3a21b4b1acbb70556fcb71a09d9c10fd29dd6dc66a0a6b81c0ce73c7dd"
 [[package]]
 name = "bacnet-transport"
 version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59af92c6738220a0ac04540de2731ce2240c9a7ba81f9d60e2aeddab8ce83452"
 dependencies = [
  "bacnet-bip-codec",
  "bacnet-bip-core",
