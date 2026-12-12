@@ -1,107 +1,340 @@
-//! BACnet/SC Hub, a minimal hub that accepts TLS WebSocket connections
+//! BACnet/SC Hub — a minimal hub that accepts TLS WebSocket connections
 //! from BACnet/SC nodes and relays messages between them.
 //!
 //! The hub performs three duties:
-//! 1. **Connection handshake**, responds to `ConnectRequest` with `ConnectAccept`.
-//! 2. **Message relay**, forwards `EncapsulatedNpdu` to the destination VMAC
-//!    (unicast) or to all connected nodes (broadcast).
-//! 3. **Heartbeat**, responds to `HeartbeatRequest` with `HeartbeatAck`.
+//! 1. **Connection handshake** — responds to `ConnectRequest` with `ConnectAccept`.
+//! 2. **Message relay** — forwards `EncapsulatedNpdu`, addressed Unknown functions,
+//!    unicast Address-Resolution/ACK, unicast Advertisement/Solicitation,
+//!    unicast/broadcast Proprietary-Message, and permitted routed `Result` messages
+//!    (for 0x01/0x02/0x03/0x04/0x05/0x0C/Unknown; Results for 0x00/0x06–0x0B stay
+//!    dropped). Relayed Results stay opaque with destination-match, no-echo, and
+//!    recipient-cap guards.
+//!    No node URI parsing, discovery, or direct-connection support is implied.
+//! 3. **Heartbeat** — responds to `HeartbeatRequest` with `HeartbeatAck`.
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use bacnet_types::enums::{ErrorClass, ErrorCode};
 use bytes::{Bytes, BytesMut};
+use futures_util::SinkExt;
+#[cfg(test)]
+use futures_util::StreamExt;
 use futures_util::stream::SplitSink;
-use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
+#[cfg(test)]
 use tokio_rustls::TlsAcceptor;
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, warn};
 
-use crate::sc_frame::{
-    decode_sc_message, encode_sc_message, is_broadcast_vmac, ScFunction, ScMessage, Vmac,
-    BROADCAST_VMAC,
+pub(super) mod admission;
+mod advertisement_transit;
+mod broadcast_rate;
+mod certificate_bindings;
+mod client;
+mod connection;
+mod context;
+mod deadlines;
+mod graceful;
+mod handler;
+mod handler_fallback;
+mod heartbeat;
+mod helpers;
+mod malformed_diag;
+mod opaque_relay;
+mod outcomes;
+mod peer_warnings;
+mod proprietary_transit;
+mod relay;
+mod relay_send;
+mod resolution_transit;
+mod retirement;
+mod tasks;
+mod timeouts;
+mod timing;
+mod tls_config;
+mod unknown_transit;
+
+pub use admission::{
+    DEFAULT_MAX_CLIENTS, DEFAULT_MAX_HANDSHAKES, ScHubAdmissionDecision, ScHubAdmissionInput,
+    ScHubAdmissionLimits, ScHubAdmissionPolicy, ScHubRegistrationKind, ScHubStatus,
 };
+pub use broadcast_rate::{ScHubBroadcastDropCounts, ScHubBroadcastRatePolicy};
+pub use certificate_bindings::{ScHubCertificateBinding, ScHubCertificateBindings};
+pub use graceful::{ScHubGracefulTimeouts, ScHubShutdownOutcome};
+pub use outcomes::ScHubOutcomeCounts;
+pub use timeouts::ScHubHandshakeTimeouts;
+pub use timing::{SC_HUB_PROBE_LIVENESS_BOUND, SC_HUB_PROBE_MAX_LIVENESS_BOUND, ScHubProbePolicy};
+pub use tls_config::ScHubTlsConfig;
+
+use client::HubClient;
+use context::{HubConnectionContext, HubListener, PeerConnection};
+use helpers::*;
+
+#[cfg(test)]
+use relay::build_hub_relay_message;
+use relay::{
+    HubRelayReject, HubRelayTarget, ResultRelayDisposition, encode_hub_relay_frame,
+    hub_relay_recipient_vmacs, hub_relay_target, relay_result,
+};
+
+use crate::sc_frame::{ScFunction, ScMessage, Vmac, decode_sc_message, encode_sc_message};
 
 type TlsStream = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
 type WsSink = SplitSink<WebSocketStream<TlsStream>, Message>;
+type DeviceUuid = [u8; 16];
 
-/// Per-client state tracked by the hub.
-struct HubClient {
+const HUB_MAX_BVLC_LENGTH: u16 = crate::sc_limits::DEFAULT_MAX_BVLC_LENGTH;
+const HUB_MAX_NPDU_LENGTH: u16 = bacnet_npdu::MAX_NPDU as u16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnectRequestVmacDisposition {
+    Accept,
+    CloseReserved,
+    Nak(ErrorClass, ErrorCode),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelayLimitDecision {
+    Send,
+    DropMaxNpdu,
+    DropMaxBvlc,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HubClientRegistrationDecision {
+    Accept,
+    Replace { old_vmac: Vmac },
+    NakDuplicateVmac,
+    NakMaxClients,
+}
+
+struct HubRelaySink {
+    vmac: Vmac,
     sink: Arc<Mutex<WsSink>>,
-    /// Maximum NPDU length this client can accept (from ConnectRequest).
-    max_npdu: u16,
-    /// Last activity time (epoch seconds), updated on every received message.
-    last_activity: Arc<std::sync::atomic::AtomicU64>,
+    closed: Arc<AtomicBool>,
+    notify: Arc<Notify>,
 }
 
 /// Shared state for the hub: connected clients keyed by VMAC.
-type Clients = Arc<Mutex<HashMap<Vmac, HubClient>>>;
+type Clients = Arc<client::ClientRegistry>;
 
 /// A minimal BACnet/SC hub.
 ///
 /// Listens on a TLS WebSocket port, accepts SC node connections, performs the
-/// Connect-Request/Connect-Accept handshake, and relays `EncapsulatedNpdu`
-/// messages between connected nodes.
+/// Connect-Request/Connect-Accept handshake, and relays messages between
+/// connected nodes.
+///
+/// Every startup requires the hosting port's VMAC (neither UNKNOWN nor BROADCAST)
+/// and the hosting device's nonzero 16-byte UUID. The caller must provision the
+/// UUID before deployment and durably reuse it for the device's entire lifetime
+/// (AB.1.5.3). The hub neither generates nor persists identity, checks UUID
+/// version/variant bits, nor binds it to a certificate. Connect-Accept advertises
+/// these exact configured bytes (AB.2.11 and AB.6).
+///
+/// Dropping the hub requests eventual worker cleanup on a running Tokio runtime.
+/// Use [`Self::stop`] to await completion before reusing its resources.
 pub struct ScHub {
     hub_vmac: Vmac,
     /// Device UUID (16 bytes, RFC 4122).
     #[allow(dead_code)]
-    hub_uuid: [u8; 16],
+    hub_uuid: DeviceUuid,
     listener_task: Option<JoinHandle<()>>,
+    tasks: tasks::Tasks,
     local_addr: Option<SocketAddr>,
+    admission: Arc<admission::AdmissionRuntime>,
+    clients: Clients,
+    active: Arc<AtomicUsize>,
 }
 
 impl ScHub {
+    /// Compatible alias for [`Self::start_with_uuid_and_timeouts`], with validated
+    /// TLS policy, a caller-specified Device UUID, and independent handshake budgets.
+    ///
+    /// [`ScHubTlsConfig::from_der`] performs credential/configuration validation
+    /// without I/O before this method can bind. All public startup methods require
+    /// the same constrained policy and share one hub lifecycle. Use [`Self::stop`]
+    /// to await worker cleanup. See [`ScHubTlsConfig`] for an executable example.
+    pub async fn start_with_tls_config(
+        bind_addr: &str,
+        tls_config: ScHubTlsConfig,
+        hub_vmac: Vmac,
+        hub_uuid: DeviceUuid,
+        timeouts: ScHubHandshakeTimeouts,
+    ) -> Result<Self, bacnet_types::error::Error> {
+        Self::start_with_uuid_and_timeouts(bind_addr, tls_config, hub_vmac, hub_uuid, timeouts)
+            .await
+    }
+
     /// Start the hub, binding to `bind_addr` (e.g. `"127.0.0.1:0"` for a
     /// random port).
     ///
     /// The hub begins accepting TLS WebSocket connections immediately on a
     /// background task.
+    ///
+    /// Requires [`ScHubTlsConfig`]: explicit CA trust, mandatory client certificate
+    /// verification, and TLS 1.3-only local policy. Uses default handshake budgets.
+    /// A zero UUID or reserved local VMAC returns a configuration error before
+    /// binding, as on every public startup route. A failed bind returns
+    /// [`Error::Transport`](bacnet_types::error::Error::Transport) with the OS
+    /// error, so [`std::io::ErrorKind::AddrInUse`] marks an occupied address.
+    /// Raw TLS acceptors are not accepted:
+    ///
+    /// ```compile_fail,E0308
+    /// use bacnet_transport::sc_hub::ScHub;
+    /// async fn raw(acceptor: tokio_rustls::TlsAcceptor) {
+    ///     let _ = ScHub::start("127.0.0.1:0", acceptor, [0x12; 6], [0x34; 16]).await;
+    /// }
+    /// ```
     pub async fn start(
         bind_addr: &str,
-        tls_acceptor: TlsAcceptor,
+        tls_config: ScHubTlsConfig,
         hub_vmac: Vmac,
+        hub_uuid: DeviceUuid,
     ) -> Result<Self, bacnet_types::error::Error> {
-        Self::start_with_uuid(bind_addr, tls_acceptor, hub_vmac, [0u8; 16]).await
+        Self::start_with_uuid(bind_addr, tls_config, hub_vmac, hub_uuid).await
     }
 
     /// Start the hub with a specific Device UUID.
+    /// Requires the same constrained TLS policy as [`Self::start`].
+    ///
+    /// ```compile_fail,E0308
+    /// use bacnet_transport::sc_hub::ScHub;
+    /// async fn raw(acceptor: tokio_rustls::TlsAcceptor) {
+    ///     let _ = ScHub::start_with_uuid("127.0.0.1:0", acceptor, [0x12; 6], [0x34; 16]).await;
+    /// }
+    /// ```
     pub async fn start_with_uuid(
         bind_addr: &str,
-        tls_acceptor: TlsAcceptor,
+        tls_config: ScHubTlsConfig,
         hub_vmac: Vmac,
-        hub_uuid: [u8; 16],
+        hub_uuid: DeviceUuid,
     ) -> Result<Self, bacnet_types::error::Error> {
+        Self::start_with_uuid_and_timeouts(
+            bind_addr,
+            tls_config,
+            hub_vmac,
+            hub_uuid,
+            ScHubHandshakeTimeouts::default(),
+        )
+        .await
+    }
+
+    /// Start with a Device UUID and validated independent handshake budgets.
+    /// Established connections are not governed by these budgets.
+    /// Requires the same constrained TLS policy as [`Self::start`].
+    ///
+    /// ```no_run
+    /// # async fn example(tls: bacnet_transport::sc_hub::ScHubTlsConfig) -> Result<(), bacnet_types::error::Error> {
+    /// use bacnet_transport::sc_hub::{ScHub, ScHubHandshakeTimeouts};
+    /// use std::time::Duration;
+    /// let budgets = ScHubHandshakeTimeouts::new(
+    ///     Duration::from_secs(5), Duration::from_secs(5), Duration::from_secs(10),
+    /// )?;
+    /// let mut hub = ScHub::start_with_uuid_and_timeouts(
+    ///     "127.0.0.1:0", tls, [0x12; 6], [0x34; 16], budgets,
+    /// ).await?;
+    /// hub.stop().await;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// ```compile_fail,E0308
+    /// use bacnet_transport::sc_hub::{ScHub, ScHubHandshakeTimeouts};
+    /// async fn raw(acceptor: tokio_rustls::TlsAcceptor) {
+    ///     let _ = ScHub::start_with_uuid_and_timeouts(
+    ///         "127.0.0.1:0", acceptor, [0x12; 6], [0x34; 16], ScHubHandshakeTimeouts::default(),
+    ///     ).await;
+    /// }
+    /// ```
+    pub async fn start_with_uuid_and_timeouts(
+        bind_addr: &str,
+        tls_config: ScHubTlsConfig,
+        hub_vmac: Vmac,
+        hub_uuid: DeviceUuid,
+        timeouts: ScHubHandshakeTimeouts,
+    ) -> Result<Self, bacnet_types::error::Error> {
+        // One local-identity enforcement point for all four public startup APIs.
+        // This deliberately does not change remote peer admission or UUID shape.
+        if hub_uuid == [0; 16] {
+            return Err(bacnet_types::error::Error::Encoding(
+                "hub device UUID must not be all zero".into(),
+            ));
+        }
+        if hub_vmac == crate::sc_frame::UNKNOWN_VMAC || hub_vmac == crate::sc_frame::BROADCAST_VMAC
+        {
+            return Err(bacnet_types::error::Error::Encoding(
+                "hub VMAC must not be UNKNOWN or BROADCAST".into(),
+            ));
+        }
+        // Admission bounds are validated before binding, like the broadcast
+        // policy: every public startup API funnels through here.
+        let admission_limits = tls_config.admission_limits();
+        admission_limits.validate()?;
+        let relay_send_budget = tls_config.relay_send_budget();
+        ScHubTlsConfig::validate_relay_send_budget(relay_send_budget)?;
+        let probe_policy = tls_config.probe_policy();
+        probe_policy.validate()?;
+        let graceful_timeouts = tls_config.graceful_timeouts();
+        graceful_timeouts.validate()?;
+        let bindings = tls_config.certificate_bindings().cloned();
+        if let Some(bindings) = &bindings {
+            bindings.validate_hub_vmac(hub_vmac)?;
+        }
+        let mut admission =
+            admission::AdmissionRuntime::new(admission_limits, tls_config.admission_policy());
+        admission.bindings = bindings;
+        let admission = Arc::new(admission);
+        let broadcast = Arc::new(broadcast_rate::HubBudget::new(
+            tls_config.broadcast_rate_policy(),
+        )?);
+        let tls_acceptor = tls_config.into_acceptor();
+        // The OS error stays intact, as on the B/IP transports, so a caller can
+        // tell a port held by another socket from other failures by its kind.
         let listener = TcpListener::bind(bind_addr)
             .await
-            .map_err(|e| bacnet_types::error::Error::Encoding(format!("Hub bind failed: {e}")))?;
+            .map_err(bacnet_types::error::Error::Transport)?;
 
-        let local_addr = listener.local_addr().map_err(|e| {
-            bacnet_types::error::Error::Encoding(format!("Hub could not read local address: {e}"))
-        })?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(bacnet_types::error::Error::Transport)?;
 
         debug!("BACnet/SC hub listening on {local_addr}");
 
-        let clients: Clients = Arc::new(Mutex::new(HashMap::new()));
+        let clients: Clients = Arc::new(client::ClientRegistry::default());
+        let active = Arc::new(AtomicUsize::new(0));
 
-        let task = tokio::spawn(accept_loop(
-            listener,
-            tls_acceptor,
-            hub_vmac,
-            hub_uuid,
-            clients,
+        let tasks = tasks::Tasks::new();
+        let tasks = tasks.with_broadcast_budget(broadcast);
+        let tasks = tasks.with_graceful_timeouts(graceful_timeouts);
+        let mut tasks = tasks.with_probe_policy(probe_policy);
+        tasks.timing.relay_send_budget = relay_send_budget;
+        let task = tokio::spawn(connection::accept_loop_with_counter(
+            HubListener {
+                listener,
+                tls_acceptor,
+                timeouts,
+            },
+            (hub_vmac, hub_uuid),
+            clients.clone(),
+            active.clone(),
+            tasks.clone(),
+            admission.clone(),
         ));
 
         Ok(Self {
             hub_vmac,
             hub_uuid,
             listener_task: Some(task),
+            tasks,
             local_addr: Some(local_addr),
+            admission,
+            clients,
+            active,
         })
     }
 
@@ -115,546 +348,280 @@ impl ScHub {
         self.hub_vmac
     }
 
-    /// Stop the hub, aborting the listener task.
+    /// Bounded hub snapshot: listener state, handshake/client counts, and
+    /// deny/drop counters (see [`ScHubStatus`]).
+    ///
+    /// Counts and kind labels only — no certificates, keys, VMAC maps, or
+    /// payloads. Each counter is atomic; the snapshot is not transactional
+    /// while workers are active, and the handshake count is approximate
+    /// under replacement churn. Usable after [`Self::stop`].
+    ///
+    /// ```
+    /// use bacnet_transport::sc_hub::{ScHub, ScHubHandshakeTimeouts, ScHubTlsConfig};
+    /// use rcgen::{CertificateParams, Issuer, KeyPair};
+    /// use rustls::pki_types::PrivatePkcs8KeyDer;
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut ca_params = CertificateParams::new(Vec::<String>::new())?;
+    /// ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    /// let ca_key = KeyPair::generate()?;
+    /// let ca = ca_params.self_signed(&ca_key)?;
+    /// let issuer = Issuer::from_params(&ca_params, &ca_key);
+    /// let key = KeyPair::generate()?;
+    /// let cert = CertificateParams::new(vec!["localhost".into()])?.signed_by(&key, &issuer)?;
+    /// let tls = ScHubTlsConfig::from_der(
+    ///     vec![ca.der().clone()], vec![cert.der().clone()],
+    ///     PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+    /// )?;
+    /// tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+    ///     let mut hub = ScHub::start(
+    ///         "127.0.0.1:0", tls, [0x12; 6], [0x34; 16],
+    ///     ).await?;
+    ///     let status = hub.status().await;
+    ///     assert!(status.listening);
+    ///     assert_eq!(status.client_count, 0);
+    ///     assert_eq!(status.handshake_count, 0);
+    ///     assert_eq!(status.admin_denied, 0);
+    ///     assert_eq!((status.limits.max_clients, status.limits.max_handshakes), (256, 256));
+    ///     hub.stop().await;
+    ///     assert!(!hub.status().await.listening);
+    ///     Ok::<_, bacnet_types::error::Error>(())
+    /// })?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn status(&self) -> ScHubStatus {
+        let client_count = self.clients.lock().await.len();
+        let handshake_count = self
+            .active
+            .load(Ordering::Relaxed)
+            .saturating_sub(client_count);
+        ScHubStatus {
+            listening: self
+                .listener_task
+                .as_ref()
+                .is_some_and(|task| !task.is_finished()),
+            limits: self.admission.limits,
+            client_count,
+            handshake_count,
+            admin_denied: self.admission.denied(),
+            broadcast_drops: self.tasks.broadcast.drop_counts(),
+            outcomes: self.clients.outcomes.snapshot(),
+        }
+    }
+
+    /// Stop admission, cancel all hub workers, and await their resource cleanup.
+    ///
+    /// This is forceful local shutdown, not the BACnet Disconnect/reciprocal
+    /// WebSocket Close sequence. Cancelling this future leaves shutdown running;
+    /// a later call can still await completion. Runtime scheduling is cooperative.
     pub async fn stop(&mut self) {
-        if let Some(task) = self.listener_task.take() {
-            task.abort();
+        self.tasks.request_shutdown();
+        if let Some(task) = self.listener_task.as_mut() {
             let _ = task.await;
+            self.listener_task = None;
         }
+    }
+
+    /// Bounded graceful shutdown alongside the preserved forceful path.
+    ///
+    /// Seals admission first (same seal as [`Self::stop`], first seal wins
+    /// the drain kind), then drives the accepting-peer disconnect exchange
+    /// per established peer: hub-initiated Disconnect-Request, awaited
+    /// Disconnect-Ack within the configured per-peer ack bound, then the
+    /// AB.7.5.5 WebSocket close handshake within the per-close bound.
+    /// Half-handshakes get a silent Close, never a Disconnect-Request. The
+    /// configured overall bound caps the whole drain with a forceful
+    /// fallback; uncooperative peers cannot hang shutdown.
+    ///
+    /// Corrected role wording follows the official 2024-04-29 errata summary
+    /// item 13 (Annex AB.6.2.3 p. 1405): in DISCONNECTING the accepting peer
+    /// (this hub) awaits the Disconnect-Ack from the initiating peer (the
+    /// node); the redline inserts "initiating" and strikes "accepting".
+    /// Adopted close order per peer: Disconnect-Request, awaited
+    /// Disconnect-Ack, then the AB.7.5.5 WebSocket close handshake.
+    ///
+    /// Shutdown ownership stays with the hub: cancelling this future leaves
+    /// shutdown running and a later call observes completion (same
+    /// cancel-safety pattern as [`Self::stop`]). Closing-but-registered peers
+    /// still read as `client_count` in [`Self::status`] until lease cleanup
+    /// removes them. Returns [`ScHubShutdownOutcome::Graceful`] only when
+    /// every peer Ack was observed and the close handshake completed without
+    /// timeout or abort; otherwise [`ScHubShutdownOutcome::Forced`]. A prior
+    /// forceful [`Self::stop`] keeps the run forced.
+    ///
+    /// Bounds come from [`ScHubTlsConfig::with_graceful_timeouts`] at
+    /// startup (defaults 5s ack + 5s close within 15s overall).
+    pub async fn shutdown_gracefully(&mut self) -> ScHubShutdownOutcome {
+        self.tasks.request_graceful();
+        if let Some(task) = self.listener_task.as_mut() {
+            let _ = task.await;
+            self.listener_task = None;
+        }
+        self.tasks
+            .get_outcome()
+            .unwrap_or(ScHubShutdownOutcome::Forced)
     }
 }
 
-// ---------------------------------------------------------------------------
-// Accept loop
-// ---------------------------------------------------------------------------
-
-// Closure passed to `accept_hdr_async` returns the upstream tungstenite
-// `ErrorResponse`, whose size is fixed by the library. The clippy lint can't
-// be addressed without changing the foreign signature.
-#[allow(clippy::result_large_err)]
-async fn accept_loop(
-    listener: TcpListener,
-    tls_acceptor: TlsAcceptor,
-    hub_vmac: Vmac,
-    hub_uuid: [u8; 16],
-    clients: Clients,
-) {
-    // Track active TCP connections (pre-handshake) to limit DoS surface.
-    let active_connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    const MAX_ACTIVE_CONNECTIONS: usize = 512;
-
-    // Heartbeat sweep: periodically check for idle clients and send HeartbeatRequest.
-    // Per spec AB.6.2, the hub shall initiate heartbeats to detect dead connections.
-    const HEARTBEAT_CHECK_INTERVAL_SECS: u64 = 30;
-    const HEARTBEAT_IDLE_THRESHOLD_SECS: u64 = 60;
-    {
-        let clients_for_hb = clients.clone();
-        let next_msg_id = std::sync::atomic::AtomicU16::new(0x8000); // hub message IDs start high
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(
-                HEARTBEAT_CHECK_INTERVAL_SECS,
-            ));
-            loop {
-                interval.tick().await;
-                let now = now_secs();
-                // Snapshot idle clients
-                let idle_clients: Vec<(Vmac, Arc<Mutex<WsSink>>)> = {
-                    let map = clients_for_hb.lock().await;
-                    map.iter()
-                        .filter(|(_, c)| {
-                            let last = c.last_activity.load(std::sync::atomic::Ordering::Acquire);
-                            now.saturating_sub(last) > HEARTBEAT_IDLE_THRESHOLD_SECS
-                        })
-                        .map(|(vmac, c)| (*vmac, Arc::clone(&c.sink)))
-                        .collect()
-                };
-                for (vmac, sink) in idle_clients {
-                    let msg_id = next_msg_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let hb = ScMessage {
-                        function: ScFunction::HeartbeatRequest,
-                        message_id: msg_id,
-                        originating_vmac: None,
-                        destination_vmac: None,
-                        dest_options: Vec::new(),
-                        data_options: Vec::new(),
-                        payload: Bytes::new(),
-                    };
-                    let mut buf = BytesMut::new();
-                    encode_sc_message(&mut buf, &hb);
-                    let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                        let mut w = sink.lock().await;
-                        w.send(Message::Binary(buf.to_vec().into())).await
-                    })
-                    .await;
-                    if let Err(_) | Ok(Err(_)) = result {
-                        warn!("Hub: heartbeat send failed for {vmac:02x?}, removing client");
-                        let mut map = clients_for_hb.lock().await;
-                        map.remove(&vmac);
-                    }
-                }
-            }
-        });
-    }
-
-    loop {
-        let (tcp_stream, peer_addr) = match listener.accept().await {
-            Ok(v) => v,
-            Err(e) => {
-                warn!("Hub accept error: {e}");
-                continue;
-            }
-        };
-
-        // Reject if too many pre-handshake connections
-        let current = active_connections.load(std::sync::atomic::Ordering::Relaxed);
-        if current >= MAX_ACTIVE_CONNECTIONS {
-            warn!("Hub: rejecting connection from {peer_addr}, max active connections ({MAX_ACTIVE_CONNECTIONS}) reached");
-            drop(tcp_stream);
-            continue;
-        }
-        active_connections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
-        debug!("Hub: new TCP connection from {peer_addr}");
-
-        let acceptor = tls_acceptor.clone();
-        let clients = clients.clone();
-        let conn_counter = active_connections.clone();
-
-        tokio::spawn(async move {
-            // Decrement connection counter when this task exits (any path).
-            struct ConnGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-            impl Drop for ConnGuard {
-                fn drop(&mut self) {
-                    self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
-            let _guard = ConnGuard(conn_counter);
-            // TLS handshake
-            let tls_stream = match acceptor.accept(tcp_stream).await {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!("Hub TLS handshake failed for {peer_addr}: {e}");
-                    return;
-                }
-            };
-
-            // WebSocket upgrade, echo the BACnet/SC subprotocol only if the client offered it.
-            let ws_stream = match tokio_tungstenite::accept_hdr_async(
-                tls_stream,
-                |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
-                 mut response: tokio_tungstenite::tungstenite::handshake::server::Response|
-                 -> Result<
-                    tokio_tungstenite::tungstenite::handshake::server::Response,
-                    tokio_tungstenite::tungstenite::handshake::server::ErrorResponse,
-                > {
-                    let client_offers = request
-                        .headers()
-                        .get("Sec-WebSocket-Protocol")
-                        .and_then(|v| v.to_str().ok())
-                        .map(|s| s.split(',').any(|p| p.trim() == "hub.bsc.bacnet.org"))
-                        .unwrap_or(false);
-                    if client_offers {
-                        response.headers_mut().insert(
-                            "Sec-WebSocket-Protocol",
-                            "hub.bsc.bacnet.org".parse().unwrap(),
-                        );
-                    }
-                    Ok(response)
-                },
-            )
-            .await
-            {
-                Ok(ws) => ws,
-                Err(e) => {
-                    warn!("Hub WebSocket upgrade failed for {peer_addr}: {e}");
-                    return;
-                }
-            };
-
-            let (write, read) = ws_stream.split();
-            let write = Arc::new(Mutex::new(write));
-
-            handle_client(peer_addr, hub_vmac, hub_uuid, read, write, clients).await;
-        });
+impl Drop for ScHub {
+    fn drop(&mut self) {
+        // The detached supervisor retains cleanup ownership on a live runtime.
+        // Drop requests forceful-seal cleanup only; it never awaits the
+        // graceful Disconnect/Ack/Close exchange. Use shutdown_gracefully()
+        // (or stop() for forceful await) before drop when the exchange matters.
+        self.tasks.request_shutdown();
     }
 }
-
-// ---------------------------------------------------------------------------
-// Per-client handler
-// ---------------------------------------------------------------------------
 
 async fn handle_client(
+    peer: PeerConnection,
+    ctx: HubConnectionContext,
+    expires: tokio::time::Instant,
+) {
+    let deadline = Arc::new(deadlines::ConnectDeadline::new(expires));
+    deadlines::serve(peer, ctx, deadline, || {}).await;
+}
+
+// Private ACK observer preserves the existing heartbeat test seam.
+#[cfg(test)]
+async fn handle_client_observed(
     peer_addr: SocketAddr,
-    hub_vmac: Vmac,
-    hub_uuid: [u8; 16],
-    mut read: futures_util::stream::SplitStream<WebSocketStream<TlsStream>>,
+    (hub_vmac, hub_uuid): (Vmac, DeviceUuid),
+    read: futures_util::stream::SplitStream<WebSocketStream<TlsStream>>,
     write: Arc<Mutex<WsSink>>,
     clients: Clients,
+    admission: Arc<admission::AdmissionRuntime>,
+    on_heartbeat_ack: impl Fn() + Send,
 ) {
-    let mut client_vmac: Option<Vmac> = None;
-    let client_activity: Arc<std::sync::atomic::AtomicU64> =
-        Arc::new(std::sync::atomic::AtomicU64::new(now_secs()));
-
-    while let Some(msg_result) = read.next().await {
-        // Update last-activity timestamp for heartbeat tracking
-        client_activity.store(now_secs(), std::sync::atomic::Ordering::Release);
-
-        let data = match msg_result {
-            Ok(Message::Binary(data)) => data.to_vec(),
-            Ok(Message::Close(_)) => {
-                debug!("Hub: client {peer_addr} sent close");
-                break;
-            }
-            Ok(Message::Ping(_) | Message::Pong(_)) => continue,
-            Ok(_) => {
-                warn!("Hub: non-binary frame from {peer_addr}, closing with 1003");
-                let mut w = write.lock().await;
-                let _ = w
-                    .send(Message::Close(Some(
-                        tokio_tungstenite::tungstenite::protocol::CloseFrame {
-                            code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Unsupported,
-                            reason: "BACnet/SC requires binary frames".into(),
-                        },
-                    )))
-                    .await;
-                break;
-            }
-            Err(e) => {
-                warn!("Hub: recv error from {peer_addr}: {e}");
-                break;
-            }
-        };
-
-        let sc_msg = match decode_sc_message(&data) {
-            Ok(m) => m,
-            Err(e) => {
-                warn!("Hub: decode error from {peer_addr}: {e}");
-                continue;
-            }
-        };
-
-        match sc_msg.function {
-            ScFunction::ConnectRequest => {
-                // Validate ConnectRequest payload is at least 26 bytes per spec AB.2.9
-                if sc_msg.payload.len() < 26 {
-                    warn!("Hub: ConnectRequest from {peer_addr} has short payload ({} bytes, need 26)", sc_msg.payload.len());
-                    let nak = build_bvlc_result_nak(
-                        sc_msg.message_id,
-                        ScFunction::ConnectRequest,
-                        0x00,
-                        0x01, // communication
-                        0x00,
-                        0x40, // message-incomplete
-                    );
-                    let mut buf = BytesMut::new();
-                    encode_sc_message(&mut buf, &nak);
-                    let mut w = write.lock().await;
-                    let _ = w.send(Message::Binary(buf.to_vec().into())).await;
-                    break;
-                }
-                let mut vmac = [0u8; 6];
-                vmac.copy_from_slice(&sc_msg.payload[0..6]);
-                // Parse Device UUID (bytes 6..22) and max lengths (bytes 22..26)
-                let mut _client_uuid = [0u8; 16];
-                _client_uuid.copy_from_slice(&sc_msg.payload[6..22]);
-                let _client_max_bvlc = u16::from_be_bytes([sc_msg.payload[22], sc_msg.payload[23]]);
-                let client_max_npdu = u16::from_be_bytes([sc_msg.payload[24], sc_msg.payload[25]]);
-                debug!("Hub: ConnectRequest from {peer_addr} vmac={vmac:02x?} max_npdu={client_max_npdu}");
-
-                // Reject reserved VMACs (unknown=0x000000000000, broadcast=0xFFFFFFFFFFFF)
-                if vmac == crate::sc_frame::UNKNOWN_VMAC || vmac == BROADCAST_VMAC {
-                    warn!("Hub: rejecting reserved VMAC {vmac:02x?} from {peer_addr}");
-                    break;
-                }
-
-                // Check for VMAC collision and register atomically under a
-                // single lock to prevent TOCTOU races.
-                const MAX_SC_CLIENTS: usize = 256;
-                {
-                    let mut map = clients.lock().await;
-                    if map.contains_key(&vmac) {
-                        warn!("Hub: VMAC collision for {vmac:02x?} from {peer_addr}");
-                        drop(map); // release lock before sending
-                        let error_result = ScMessage {
-                            function: ScFunction::Result,
-                            message_id: sc_msg.message_id,
-                            originating_vmac: None,
-                            destination_vmac: None,
-                            dest_options: Vec::new(),
-                            data_options: Vec::new(),
-                            payload: Bytes::from(vec![
-                                ScFunction::ConnectRequest.to_raw(), // result-for function
-                                0x01,                                // result code = NAK
-                                0x00, // error header marker (no data, type=0)
-                                0x00,
-                                0x01, // error_class = 1 (communication)
-                                0x00,
-                                0x01, // error_code = 1 (duplicate vmac)
-                            ]),
-                        };
-                        let mut buf = BytesMut::new();
-                        encode_sc_message(&mut buf, &error_result);
-                        let mut w = write.lock().await;
-                        let _ = w.send(Message::Binary(buf.to_vec().into())).await;
-                        break;
-                    }
-                    if map.len() >= MAX_SC_CLIENTS {
-                        warn!("SC Hub: max clients reached, rejecting connection");
-                        drop(map);
-                        let error_result = ScMessage {
-                            function: ScFunction::Result,
-                            message_id: sc_msg.message_id,
-                            originating_vmac: None,
-                            destination_vmac: None,
-                            dest_options: Vec::new(),
-                            data_options: Vec::new(),
-                            payload: Bytes::from(vec![
-                                ScFunction::ConnectRequest.to_raw(),
-                                0x01, // NAK
-                                0x00, // error header marker
-                                0x00,
-                                0x01, // error_class = 1 (communication)
-                                0x00,
-                                0x02, // error_code = 2 (other)
-                            ]),
-                        };
-                        let mut buf = BytesMut::new();
-                        encode_sc_message(&mut buf, &error_result);
-                        let mut w = write.lock().await;
-                        let _ = w.send(Message::Binary(buf.to_vec().into())).await;
-                        break;
-                    }
-                    map.insert(
-                        vmac,
-                        HubClient {
-                            sink: write.clone(),
-                            max_npdu: client_max_npdu,
-                            last_activity: client_activity.clone(),
-                        },
-                    );
-                }
-                client_vmac = Some(vmac);
-
-                let mut accept_payload = Vec::with_capacity(26);
-                accept_payload.extend_from_slice(&hub_vmac);
-                accept_payload.extend_from_slice(&hub_uuid);
-                accept_payload.extend_from_slice(&1476u16.to_be_bytes());
-                accept_payload.extend_from_slice(&1476u16.to_be_bytes());
-                let accept = ScMessage {
-                    function: ScFunction::ConnectAccept,
-                    message_id: sc_msg.message_id,
-                    originating_vmac: None,
-                    destination_vmac: None,
-                    dest_options: Vec::new(),
-                    data_options: Vec::new(),
-                    payload: Bytes::from(accept_payload),
-                };
-                let mut buf = BytesMut::new();
-                encode_sc_message(&mut buf, &accept);
-
-                let mut w = write.lock().await;
-                if let Err(e) = w.send(Message::Binary(buf.to_vec().into())).await {
-                    warn!("Hub: failed to send ConnectAccept to {peer_addr}: {e}");
-                    break;
-                }
-            }
-
-            ScFunction::HeartbeatRequest => {
-                let ack = ScMessage {
-                    function: ScFunction::HeartbeatAck,
-                    message_id: sc_msg.message_id,
-                    originating_vmac: None,
-                    destination_vmac: None,
-                    dest_options: Vec::new(),
-                    data_options: Vec::new(),
-                    payload: Bytes::new(),
-                };
-                let mut buf = BytesMut::new();
-                encode_sc_message(&mut buf, &ack);
-
-                let mut w = write.lock().await;
-                if let Err(e) = w.send(Message::Binary(buf.to_vec().into())).await {
-                    warn!("Hub: failed to send HeartbeatAck to {peer_addr}: {e}");
-                    break;
-                }
-            }
-
-            ScFunction::DisconnectRequest => {
-                debug!("Hub: DisconnectRequest from {peer_addr}");
-                let ack = ScMessage {
-                    function: ScFunction::DisconnectAck,
-                    message_id: sc_msg.message_id,
-                    originating_vmac: None,
-                    destination_vmac: None,
-                    dest_options: Vec::new(),
-                    data_options: Vec::new(),
-                    payload: Bytes::new(),
-                };
-                let mut buf = BytesMut::new();
-                encode_sc_message(&mut buf, &ack);
-
-                let mut w = write.lock().await;
-                let _ = w.send(Message::Binary(buf.to_vec().into())).await;
-                break;
-            }
-
-            ScFunction::EncapsulatedNpdu => {
-                let Some(registered_vmac) = client_vmac else {
-                    warn!("Hub: EncapsulatedNpdu before ConnectRequest from {peer_addr}, sending NAK");
-                    let nak = build_bvlc_result_nak(
-                        sc_msg.message_id,
-                        ScFunction::EncapsulatedNpdu,
-                        0x00,
-                        0x01, // communication
-                        0x00,
-                        0x01, // other
-                    );
-                    let mut buf = BytesMut::new();
-                    encode_sc_message(&mut buf, &nak);
-                    let mut w = write.lock().await;
-                    let _ = w.send(Message::Binary(buf.to_vec().into())).await;
-                    continue;
-                };
-
-                let sender_vmac = sc_msg.originating_vmac.unwrap_or([0; 6]);
-                if sender_vmac != registered_vmac {
-                    warn!(
-                        "originating VMAC {:?} does not match registered {:?}, dropping",
-                        sender_vmac, registered_vmac
-                    );
-                    continue;
-                }
-
-                let dest = sc_msg.destination_vmac.unwrap_or(BROADCAST_VMAC);
-
-                let npdu_len = sc_msg.payload.len();
-
-                // Hub adds Originating Virtual Address; strips Destination for unicast.
-                let relay_msg = if is_broadcast_vmac(&dest) {
-                    ScMessage {
-                        originating_vmac: Some(sender_vmac),
-                        ..sc_msg
-                    }
-                } else {
-                    ScMessage {
-                        originating_vmac: Some(sender_vmac),
-                        destination_vmac: None, // strip for unicast
-                        ..sc_msg
-                    }
-                };
-                let mut relay_buf = BytesMut::new();
-                encode_sc_message(&mut relay_buf, &relay_msg);
-                let relay_bytes: Vec<u8> = relay_buf.to_vec();
-
-                if is_broadcast_vmac(&dest) {
-                    // Parallel broadcast relay with per-client timeout
-                    let sinks: Vec<(Vmac, Arc<Mutex<WsSink>>)> = {
-                        let map = clients.lock().await;
-                        map.iter()
-                            .filter(|(vmac, _)| **vmac != sender_vmac)
-                            .map(|(vmac, c)| (*vmac, Arc::clone(&c.sink)))
-                            .collect()
-                    };
-                    let relay_shared = Bytes::from(relay_bytes);
-                    let futs: Vec<_> = sinks
-                        .into_iter()
-                        .map(|(vmac, sink)| {
-                            let data = relay_shared.clone();
-                            async move {
-                                let result = tokio::time::timeout(
-                                    std::time::Duration::from_secs(5),
-                                    async {
-                                        let mut w = sink.lock().await;
-                                        w.send(Message::Binary(data.to_vec().into())).await
-                                    },
-                                )
-                                .await;
-                                if let Err(_) | Ok(Err(_)) = result {
-                                    warn!("Hub: broadcast relay failed to {vmac:02x?}");
-                                }
-                            }
-                        })
-                        .collect();
-                    futures_util::future::join_all(futs).await;
-                } else {
-                    let target = {
-                        let map = clients.lock().await;
-                        map.get(&dest).map(|c| (Arc::clone(&c.sink), c.max_npdu))
-                    };
-                    if let Some((sink, max_npdu)) = target {
-                        if npdu_len > max_npdu as usize {
-                            warn!(
-                                "Hub: NPDU ({npdu_len} bytes) exceeds target max_npdu ({max_npdu}) for {dest:02x?}, dropping"
-                            );
-                        } else {
-                            let mut w = sink.lock().await;
-                            if let Err(e) = w.send(Message::Binary(relay_bytes.into())).await {
-                                warn!("Hub: unicast relay error to {dest:02x?}: {e}");
-                            }
-                        }
-                    } else {
-                        debug!("Hub: no client with vmac {dest:02x?} for unicast relay");
-                    }
-                }
-            }
-
-            other => {
-                debug!("Hub: unknown function {other:?} from {peer_addr}, sending NAK");
-                let nak = build_bvlc_result_nak(
-                    sc_msg.message_id,
-                    other,
-                    0x00,
-                    0x01, // communication
-                    0x00,
-                    0x01, // other
-                );
-                let mut buf = BytesMut::new();
-                encode_sc_message(&mut buf, &nak);
-                let mut w = write.lock().await;
-                let _ = w.send(Message::Binary(buf.to_vec().into())).await;
-            }
-        }
-    }
-
-    if let Some(vmac) = client_vmac {
-        let mut map = clients.lock().await;
-        map.remove(&vmac);
-        debug!("Hub: client {peer_addr} (vmac={vmac:02x?}) disconnected");
-    }
+    let deadline = Arc::new(deadlines::ConnectDeadline::new(
+        tokio::time::Instant::now() + ScHubHandshakeTimeouts::default().connect_request(),
+    ));
+    // The observed test seam bypasses TLS with no client authentication.
+    // Never graceful: a fresh supervisor never fires, preserving the
+    // forceful/discard-Ack behavior for heartbeat tests.
+    let tasks = tasks::Tasks::new();
+    let graceful = tasks.graceful_ctx();
+    let timing = heartbeat_test_support::probe_runtime();
+    deadlines::serve(
+        PeerConnection {
+            addr: peer_addr,
+            read,
+            write,
+            verified_leaf: None,
+        },
+        HubConnectionContext {
+            hub: (hub_vmac, hub_uuid),
+            clients,
+            admission,
+            graceful,
+            timing,
+        },
+        deadline,
+        on_heartbeat_ack,
+    )
+    .await;
 }
 
-/// Build a BVLC-Result NAK message.
-fn build_bvlc_result_nak(
-    message_id: u16,
-    result_for: ScFunction,
-    error_class_hi: u8,
-    error_class_lo: u8,
-    error_code_hi: u8,
-    error_code_lo: u8,
-) -> ScMessage {
-    ScMessage {
-        function: ScFunction::Result,
-        message_id,
-        originating_vmac: None,
-        destination_vmac: None,
-        dest_options: Vec::new(),
-        data_options: Vec::new(),
-        payload: Bytes::from(vec![
-            result_for.to_raw(),
-            0x01, // NAK
-            0x00, // error header marker
-            error_class_hi,
-            error_class_lo,
-            error_code_hi,
-            error_code_lo,
-        ]),
-    }
-}
+#[cfg(test)]
+mod tests;
 
-/// Current time in seconds since UNIX epoch.
-fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
+#[cfg(test)]
+mod admission_tests;
+
+#[cfg(test)]
+mod connect_validation_tests;
+#[cfg(test)]
+mod connection_warning_tests;
+#[cfg(test)]
+mod deadline_capacity_tests;
+#[cfg(test)]
+mod deadline_commit_tests;
+#[cfg(test)]
+mod deadline_test_support;
+#[cfg(test)]
+mod deadline_tests;
+#[cfg(test)]
+mod disconnect_validation_tests;
+#[cfg(test)]
+mod heartbeat_generation_tests;
+#[cfg(test)]
+mod heartbeat_test_support;
+#[cfg(test)]
+mod heartbeat_tests;
+#[cfg(test)]
+mod heartbeat_validation_tests;
+#[cfg(test)]
+mod peer_uuid_tests;
+#[cfg(test)]
+mod response_silence_lifecycle_tests;
+#[cfg(test)]
+mod response_silence_tests;
+
+#[cfg(test)]
+mod empty_npdu_tests;
+
+#[cfg(test)]
+mod empty_npdu_retirement_tests;
+
+#[cfg(test)]
+mod ws_limits_tests;
+
+#[cfg(test)]
+mod ws_capacity_tests;
+#[cfg(test)]
+pub(crate) mod ws_limits_test_support;
+
+#[cfg(test)]
+mod shutdown_tests;
+
+#[cfg(test)]
+mod graceful_tests;
+
+#[cfg(test)]
+mod task_tests;
+
+#[cfg(test)]
+mod shutdown_blocked_tests;
+
+#[cfg(test)]
+mod unicast_deadline_tests;
+
+#[cfg(test)]
+mod retirement_tests;
+
+#[cfg(test)]
+mod retirement_lifecycle_tests;
+
+#[cfg(test)]
+mod retirement_io_tests;
+
+#[cfg(test)]
+mod retirement_capacity_tests;
+
+#[cfg(test)]
+mod unknown_transit_lifecycle_tests;
+#[cfg(test)]
+mod unknown_transit_tests;
+
+#[cfg(test)]
+mod advertisement_transit_tests;
+#[cfg(test)]
+mod proprietary_transit_tests;
+#[cfg(test)]
+mod resolution_transit_lifecycle_tests;
+#[cfg(test)]
+mod resolution_transit_tests;
+
+#[cfg(test)]
+mod probe_liveness_tests;
+#[cfg(test)]
+mod probe_tests;
+
+#[cfg(test)]
+mod outcome_tests;
+
+#[cfg(test)]
+mod relay_budget_tests;
+
+#[cfg(test)]
+mod peer_close_tests;

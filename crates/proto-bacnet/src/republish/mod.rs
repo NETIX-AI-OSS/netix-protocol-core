@@ -12,9 +12,10 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context as _, Result};
 use bacnet_client::client::BACnetClient;
-use bacnet_services::common::PropertyReference;
-use bacnet_services::rpm::ReadAccessSpecification;
-use bacnet_transport::bip::{BipTransport, ForeignDeviceConfig};
+use bacnet_services::who_is::DeviceInstanceRange;
+use bacnet_transport::bip::{BipTransport, ForeignDeviceConfig, DEFAULT_BACNET_PORT};
+use bacnet_transport::bvll::encode_bip_mac;
+use bacnet_types::constructed::{PropertyReference, ReadAccessSpecification};
 use bacnet_types::enums::{ObjectType, PropertyIdentifier};
 use bacnet_types::primitives::ObjectIdentifier;
 use futures_util::stream::{self, StreamExt};
@@ -194,13 +195,46 @@ fn parse_conn(conn: &Addressing, interfaces: &[NetworkInterface]) -> ConnCfg {
     }
 }
 
+impl ConnCfg {
+    fn loopback_discovery(&self) -> bool {
+        self.broadcast.is_loopback() && self.bbmd.is_none()
+    }
+}
+
+// A loopback discovery address targets a local device directly. Keep it out
+// of the transport's group-address classification so later reads can unicast.
+async fn discover_who_is(
+    client: &BacnetIpClient,
+    cfg: &ConnCfg,
+    range: Option<DeviceInstanceRange>,
+) -> Result<()> {
+    if cfg.loopback_discovery() {
+        let port = if cfg.port == 0 {
+            DEFAULT_BACNET_PORT
+        } else {
+            cfg.port
+        };
+        let mac = encode_bip_mac(cfg.broadcast.octets(), port);
+        client.who_is_directed(&mac, range).await?;
+    } else {
+        client.who_is(range).await?;
+    }
+    Ok(())
+}
+
 async fn build_client(cfg: &ConnCfg, interface: Ipv4Addr) -> Result<BacnetIpClient> {
-    let mut transport = BipTransport::new(interface, cfg.port, cfg.broadcast);
+    let broadcast = if cfg.loopback_discovery() {
+        Ipv4Addr::BROADCAST
+    } else {
+        cfg.broadcast
+    };
+    let mut transport = BipTransport::new(interface, cfg.port, broadcast);
     if let Some(bbmd) = &cfg.bbmd {
         transport.register_as_foreign_device(ForeignDeviceConfig {
             bbmd_ip: bbmd.address,
             bbmd_port: bbmd.port,
             ttl: bbmd.ttl_secs,
+            renewal_interval: None,
         });
     }
     BACnetClient::<BipTransport>::generic_builder()
@@ -346,7 +380,7 @@ impl RepublishProtocol for BacnetRepublishProtocol {
                 }
             };
             for _ in 0..DISCOVERY_BROADCAST_PASSES {
-                if client.who_is(None, None).await.is_err() {
+                if discover_who_is(&client, &cfg, None).await.is_err() {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(cfg.discovery_window_ms)).await;
