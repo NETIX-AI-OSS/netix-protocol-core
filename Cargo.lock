@@ -599,13 +599,36 @@ dependencies = [
 ]
 
 [[package]]
-name = "bacnet-client"
-version = "0.9.0"
+name = "bacnet-bip-codec"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2a6c61c544ffa6e327f4319511ecf61608bc9033cd91fdaf2cc67f192ee26c4"
+checksum = "19f1d0d61a2f1b3e94380ed21bbd498f9b0bf78a08d03b2d60e85f0137a427d1"
+dependencies = [
+ "bytes",
+]
+
+[[package]]
+name = "bacnet-bip-core"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c1e1dcf3e07f4846e6ae6d482045eeb813e3f6e0cb7babe9bbe6d7857a72730"
+dependencies = [
+ "bacnet-bip-codec",
+ "bacnet-npdu",
+ "bacnet-time",
+]
+
+[[package]]
+name = "bacnet-client"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "49adf21f26f6ac83eaa3ff910a13209a1830f79c0d96bd2eec15f195ea3cae35"
 dependencies = [
  "bacnet-encoding",
+ "bacnet-endpoint-core",
  "bacnet-network",
+ "bacnet-npdu",
+ "bacnet-router-core",
  "bacnet-services",
  "bacnet-transport",
  "bacnet-types",
@@ -617,27 +640,78 @@ dependencies = [
 
 [[package]]
 name = "bacnet-encoding"
-version = "0.9.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c60f48cbf28c5d8cb9e6669effb8f618eae84d4a71f5394186702a23daaf3f08"
+checksum = "209e6b2b29339858c0c96e248276da4e391d70a05f6b3c2a92f02113ee1485d7"
 dependencies = [
+ "bacnet-npdu",
  "bacnet-types",
  "bytes",
  "tracing",
 ]
 
 [[package]]
-name = "bacnet-network"
-version = "0.9.0"
+name = "bacnet-endpoint-core"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3580673570e3fb0038087644ddcd93fdc54e5c91311751b1d2d3e87c30d01813"
+checksum = "89651192a605c755fb1c2f51a77da47aea4fd6132a1d1688512684de6e8df168"
 dependencies = [
  "bacnet-encoding",
+ "bacnet-network",
+ "bacnet-npdu",
+ "bacnet-transport",
+ "bacnet-types",
+ "tokio",
+]
+
+[[package]]
+name = "bacnet-mstp-codec"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2fee9b70c8374e0536394648eb8328ac27b3cdc6677197f8b89d9277934779de"
+
+[[package]]
+name = "bacnet-mstp-core"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e5ce7b221d4f0e006f482ee2fbe2f69f6b9b11deb5cffaeeb705fa975bcdf840"
+dependencies = [
+ "bacnet-mstp-codec",
+ "bacnet-npdu",
+ "bacnet-time",
+]
+
+[[package]]
+name = "bacnet-network"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1f65e46c40460083dd0a0678b5c40f80d91576165719daee9c724148031ec6a8"
+dependencies = [
+ "bacnet-encoding",
+ "bacnet-npdu",
+ "bacnet-router-core",
+ "bacnet-time",
  "bacnet-transport",
  "bacnet-types",
  "bytes",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "bacnet-npdu"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d00e872b8df4e1d1971616bf6ce394b250846e51adec15b91ed0c706cc5d79d7"
+
+[[package]]
+name = "bacnet-router-core"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dccd19048bfa4bf33a80ee6d313e5817204df50f022b4a739e6fe59172a1eee5"
+dependencies = [
+ "bacnet-npdu",
+ "bacnet-time",
 ]
 
 [[package]]
@@ -663,24 +737,37 @@ dependencies = [
 
 [[package]]
 name = "bacnet-services"
-version = "0.9.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f022ddc9f0081022abfe74242fb10c2209680fff64304471b378b45afbe3f8a"
+checksum = "b2f85e8129f061e3d96db4c790e9c10aa64b8899c9606761b2b1693c913a411c"
 dependencies = [
  "bacnet-encoding",
  "bacnet-types",
  "bytes",
- "tracing",
 ]
 
 [[package]]
+name = "bacnet-time"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "59fe4d3a21b4b1acbb70556fcb71a09d9c10fd29dd6dc66a0a6b81c0ce73c7dd"
+
+[[package]]
 name = "bacnet-transport"
-version = "0.9.0"
+version = "0.15.0"
 dependencies = [
+ "bacnet-bip-codec",
+ "bacnet-bip-core",
  "bacnet-encoding",
+ "bacnet-mstp-codec",
+ "bacnet-mstp-core",
+ "bacnet-npdu",
+ "bacnet-time",
  "bacnet-types",
  "bytes",
+ "getrandom 0.3.4",
  "libc",
+ "nix",
  "socket2 0.6.5",
  "tokio",
  "tracing",
@@ -689,10 +776,11 @@ dependencies = [
 
 [[package]]
 name = "bacnet-types"
-version = "0.9.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6975f24ce6506f2906d08bec590272f0001de67cf1090f1f149bb3ce58c494c3"
+checksum = "035904d771da718e3b9261d1d7cdbd2c3519dabc13ffe395cf68cd47f21dd5e8"
 dependencies = [
+ "bacnet-npdu",
  "bitflags 2.13.2",
  "smallvec",
  "thiserror 2.0.21",
@@ -3379,6 +3467,19 @@ name = "new_debug_unreachable"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
+
+[[package]]
+name = "nix"
+version = "0.31.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+ "memoffset",
+]
 
 [[package]]
 name = "no_std_io2"

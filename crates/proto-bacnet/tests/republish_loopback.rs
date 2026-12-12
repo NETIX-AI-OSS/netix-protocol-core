@@ -21,14 +21,8 @@ use republish_core::RepublishRegistry;
 /// Device instance assigned by [`SimulatorConfig`] with `device_id_base: 1000`, one template block, and a single instance (`1100 + 0`).
 const DEVICE_INSTANCE: u32 = 1100;
 
-/// Both tests bind the BACnet default UDP port (47808), so this serial guard holds each to sole use of it; poisoning is ignored so one panic doesn't cascade.
-static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn serial_guard() -> std::sync::MutexGuard<'static, ()> {
-    SERIAL
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
+/// Both tests bind the default BACnet UDP port (47808).
+static SERIAL: Mutex<()> = Mutex::const_new(());
 
 fn sim_config() -> SimulatorConfig {
     let mut templates = HashMap::new();
@@ -73,7 +67,7 @@ fn sim_config() -> SimulatorConfig {
 
 #[tokio::test]
 async fn republisher_discovers_browses_and_polls_simulator_over_bacnet() {
-    let _serial = serial_guard();
+    let _serial = SERIAL.lock().await;
     // Port 0 binds sim on UDP/47808 default; client uses ephemeral bind.
     let sim_port = 0u16;
 
@@ -173,7 +167,7 @@ async fn republisher_discovers_browses_and_polls_simulator_over_bacnet() {
 /// `discover_on_start`'s runtime half: [`republish_core::worker::discover_points`] builds an in-memory, identity-faithful point set with no hand-authored config, and polls to live values.
 #[tokio::test]
 async fn discover_on_start_builds_identity_faithful_points_and_polls() {
-    let _serial = serial_guard();
+    let _serial = SERIAL.lock().await;
     let sim_port = 0u16;
 
     let sim = Arc::new(Mutex::new(Simulation::new(&sim_config()).unwrap()));

@@ -1,432 +1,350 @@
-use std::sync::Arc;
-
+use bacnet_mstp_codec::BROADCAST_MAC;
+use bacnet_mstp_core::{Duration as CoreDuration, QueueRefusal};
+use bacnet_time::HostClock;
 use bacnet_types::error::Error;
-use bytes::{Bytes, BytesMut};
-use tokio::sync::{mpsc, Mutex};
-use tracing::{debug, warn};
+use tokio::sync::{Mutex, mpsc};
 
-use crate::mstp_frame::{
-    decode_frame, encode_frame, find_preamble, FrameType, MstpFrame, BROADCAST_MAC,
+use super::adapter::Task;
+use super::diagnostics::increment;
+use super::queues::{EnqueueError, SharedQueues};
+use super::{
+    BoxedSerial, DedicatedRuntime, Echo, MstpConfig, MstpDiagnostics, MstpExecutionMode,
+    MstpExecutionStatus, SerialPort,
 };
 use crate::port::{ReceivedNpdu, TransportPort};
-
-use super::{
-    calculate_t_frame_abort_us, calculate_t_turnaround_us, next_addr, MasterNode, MasterState,
-    MstpConfig, SerialPort, MSTP_MAX_FRAME_BUF, T_NO_TOKEN_MS, T_REPLY_DELAY_MS,
-    T_REPLY_TIMEOUT_MS, T_USAGE_TIMEOUT_MS,
-};
+use crate::runtime_clock::tokio_clock;
 
 // ---------------------------------------------------------------------------
 // MS/TP Transport
 // ---------------------------------------------------------------------------
 
 /// MS/TP transport implementing [`TransportPort`].
+///
+/// [`start`](TransportPort::start) validates the [`MstpConfig`] and spawns a
+/// task that owns the serial port and runs the portable master core (see the
+/// [module docs](super)). Sends queue NPDUs for the core, which sends them
+/// when this station holds the token; a full queue or an NPDU longer than
+/// the port sends ([`Self::max_npdu_length`]) is refused at once.
+///
+/// `bacnet_network`'s `BACnetRouter` turns on
+/// [`MstpConfig::extended_frames`] for every MS/TP port it routes,
+/// through [`TransportPort::prepare_for_routing`], since Clause 9.3 requires
+/// them of a routing node; any other use keeps the configured setting.
 pub struct MstpTransport<S: SerialPort> {
     serial: Option<S>,
     config: MstpConfig,
     local_mac: [u8; 1],
-    node: Option<Arc<Mutex<MasterNode>>>,
-    recv_task: Option<tokio::task::JoinHandle<()>>,
+    link: Option<Link>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    execution_mode: MstpExecutionMode,
+    dedicated_runtime: Option<DedicatedRuntime>,
+    diagnostics: MstpDiagnostics,
+    /// See [`Self::frame_tap`].
+    frame_tap: crate::tap::FrameTap,
+}
+
+/// What a send needs from a started transport.
+struct Link {
+    queues: SharedQueues,
+    clock: HostClock,
+    queue_max_age: CoreDuration,
 }
 
 impl<S: SerialPort> MstpTransport<S> {
+    /// Create an MS/TP transport over `serial`; the node starts when the transport is started.
     pub fn new(serial: S, config: MstpConfig) -> Self {
         let mac = config.this_station;
         Self {
             serial: Some(serial),
             config,
             local_mac: [mac],
-            node: None,
-            recv_task: None,
+            link: None,
+            task: None,
+            execution_mode: MstpExecutionMode::default(),
+            dedicated_runtime: None,
+            diagnostics: MstpDiagnostics::new(),
+            frame_tap: crate::tap::FrameTap::new(),
         }
     }
 
-    /// Get the master node state (for testing/inspection).
-    pub fn node_state(&self) -> Option<&Arc<Mutex<MasterNode>>> {
-        self.node.as_ref()
+    /// Configure execution placement for the next `start`; call before starting.
+    /// The default is [`MstpExecutionMode::Tokio`]. No serial or master-node
+    /// settings change, and an already-running loop is not migrated.
+    ///
+    /// Dedicated execution isolates MAC polling and backend blocking work from
+    /// the application pool. On its own it does not shorten OS scheduling
+    /// delays; on Linux its [`MstpThreadConfig`](super::MstpThreadConfig)
+    /// can ask for `SCHED_FIFO` and CPU affinity, which `start` applies or
+    /// fails on, and [`Self::execution_status`] reports. Async serial resources
+    /// opened on another reactor still require that reactor to remain running.
+    /// `stop` waits for teardown; `abort`/drop request cancellation without waiting.
+    /// Neither can interrupt an in-progress blocking syscall or undo queued bytes.
+    pub fn with_execution_mode(mut self, mode: MstpExecutionMode) -> Self {
+        self.execution_mode = mode;
+        self
+    }
+
+    /// Obtain a cloneable, counts-only handle before transferring transport ownership.
+    /// Cloning retains no serial or runtime ownership; snapshots remain readable
+    /// after stop/drop. See [`MstpDiagnostics`] for lifecycle and coherence limits.
+    ///
+    /// ```
+    /// use bacnet_transport::mstp::{LoopbackSerial, MstpConfig, MstpTransport};
+    /// let (serial, _peer) = LoopbackSerial::pair();
+    /// let transport = MstpTransport::new(serial, MstpConfig::default());
+    /// let diagnostics = transport.diagnostics();
+    /// let observer = diagnostics.clone();
+    /// let before = diagnostics.snapshot();
+    /// // Move `transport` into your BACnetRouter/endpoint here. The observer
+    /// // remains independent; no second serial open or TransportPort API needed.
+    /// let owned_transport = transport;
+    /// drop(owned_transport);
+    /// assert_eq!(observer.snapshot(), before);
+    /// ```
+    pub fn diagnostics(&self) -> MstpDiagnostics {
+        self.diagnostics.clone()
+    }
+
+    /// How the MAC loop runs, once [`start`](TransportPort::start) has
+    /// succeeded: whether on a thread of its own, and the real-time
+    /// priority and CPU affinity that thread reads back. `None` before
+    /// then. The [diagnostics handle](Self::diagnostics) reports the same,
+    /// after the transport has moved
+    /// ([`MstpDiagnostics::execution_status`]).
+    pub fn execution_status(&self) -> Option<MstpExecutionStatus> {
+        self.diagnostics.execution_status()
+    }
+
+    /// This transport's frame tap: every frame this station sends and
+    /// every frame it hears on the line, preamble to CRC, for whoever
+    /// subscribes: data frames and the control frames the master node
+    /// handles itself (the token, polls, postponed replies) alike. Like
+    /// [`Self::diagnostics`], the tap outlives a move of the transport:
+    /// clone it, or subscribe, before handing the transport over. See
+    /// [`crate::tap`].
+    pub fn frame_tap(&self) -> &crate::tap::FrameTap {
+        &self.frame_tap
+    }
+
+    /// The configuration the next `start` uses: what [`Self::new`] was
+    /// given, with extended frames on if a router prepared the port
+    /// ([`TransportPort::prepare_for_routing`]).
+    pub fn config(&self) -> &MstpConfig {
+        &self.config
+    }
+
+    /// The longest NPDU the port sends or takes, as the network layer sees
+    /// it: 1497 octets with extended frames, 501 without
+    /// ([`MstpConfig::max_npdu_length`]).
+    pub fn max_npdu_length(&self) -> usize {
+        self.config.max_npdu_length()
+    }
+
+    /// This transport with its serial port boxed, the form
+    /// [`AnyTransport`](crate::any::AnyTransport)'s MS/TP variant holds;
+    /// `From<MstpTransport<S>> for AnyTransport` calls it. Its
+    /// configuration, execution mode, diagnostics and frame tap carry over,
+    /// and so does a running task: the port it owns stays unboxed.
+    pub fn into_boxed(mut self) -> MstpTransport<BoxedSerial> {
+        MstpTransport {
+            serial: self.serial.take().map(BoxedSerial::new),
+            config: self.config.clone(),
+            local_mac: self.local_mac,
+            link: self.link.take(),
+            task: self.task.take(),
+            execution_mode: std::mem::take(&mut self.execution_mode),
+            dedicated_runtime: self.dedicated_runtime.take(),
+            diagnostics: std::mem::replace(&mut self.diagnostics, MstpDiagnostics::new()),
+            frame_tap: std::mem::replace(&mut self.frame_tap, crate::tap::FrameTap::new()),
+        }
+        // `self` now holds nothing its `Drop` would release.
+    }
+
+    fn abort_task_and_release_state(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+        self.dedicated_runtime.take();
+        self.serial.take();
+        self.link.take();
+    }
+
+    /// Queue an NPDU for the core, refusing it at once if it cannot be sent.
+    fn enqueue(&self, destination: u8, npdu: &[u8]) -> Result<(), Error> {
+        let Some(link) = &self.link else {
+            return Err(Error::Transport(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "MS/TP transport not started",
+            )));
+        };
+        let result = link
+            .queues
+            .enqueue(destination, npdu, link.clock.now(), link.queue_max_age);
+        let counts = &self.diagnostics.counters;
+        counts.publish_queues(&link.queues);
+        match result {
+            Ok(()) => Ok(()),
+            Err(EnqueueError::Closed) => Err(Error::Transport(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "MS/TP transport is no longer running",
+            ))),
+            Err(EnqueueError::Rejected(QueueRefusal::Oversize)) => {
+                increment(&counts.outbound_oversize);
+                let class = if self.config.extended_frames {
+                    "extended"
+                } else {
+                    "standard"
+                };
+                Err(Error::Encoding(format!(
+                    "MS/TP NPDU length {} exceeds {class}-frame maximum {}",
+                    npdu.len(),
+                    self.config.max_npdu_length()
+                )))
+            }
+            Err(EnqueueError::Rejected(QueueRefusal::Full)) => {
+                increment(&counts.outbound_queue_full);
+                Err(Error::Transport(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "MS/TP TX queue full",
+                )))
+            }
+            Err(EnqueueError::Rejected(reason)) => Err(Error::Transport(std::io::Error::other(
+                format!("MS/TP NPDU not queued: {reason:?}"),
+            ))),
+        }
     }
 }
 
 impl<S: SerialPort> TransportPort for MstpTransport<S> {
+    fn supports_local_nonrouter_number_controls(&self) -> bool {
+        true
+    }
+
     async fn start(&mut self) -> Result<mpsc::Receiver<ReceivedNpdu>, Error> {
-        /// NPDU receive channel capacity, smaller than BIP/Ethernet for low-bandwidth serial.
+        /// NPDU receive channel capacity — smaller than BIP/Ethernet for low-bandwidth serial.
         const NPDU_CHANNEL_CAPACITY: usize = 64;
 
-        let (npdu_tx, npdu_rx) = mpsc::channel(NPDU_CHANNEL_CAPACITY);
+        let config = self.config.core_config()?;
+        self.execution_mode.validate()?;
+        let not_started = || Error::Encoding("MS/TP transport already started".into());
+        self.serial
+            .as_ref()
+            .ok_or_else(not_started)?
+            .echo()
+            .validate()?;
 
-        let node = Arc::new(Mutex::new(MasterNode::new(self.config.clone())?));
-        self.node = Some(node.clone());
-
-        let serial = self
-            .serial
-            .take()
-            .ok_or_else(|| Error::Encoding("MS/TP transport already started".into()))?;
-
-        let serial = Arc::new(serial);
-        let serial_clone = serial.clone();
-        let t_turnaround_us = calculate_t_turnaround_us(self.config.baud_rate);
-        let t_frame_abort_us = calculate_t_frame_abort_us(self.config.baud_rate);
-
-        // Receive loop using tokio::select! with timer
-        let task = tokio::spawn(async move {
-            let mut recv_buf = vec![0u8; 2048];
-            let mut frame_buf = Vec::with_capacity(2048);
-            let mut last_byte_time = tokio::time::Instant::now();
-
-            // Start with T_NO_TOKEN timeout, if we don't see anything, claim the token
-            let sleep = tokio::time::sleep(tokio::time::Duration::from_millis(T_NO_TOKEN_MS));
-            tokio::pin!(sleep);
-
-            let mut encode_buf = BytesMut::with_capacity(1024);
-
-            loop {
-                tokio::select! {
-                    // Branch 1: serial data arrives
-                    result = serial_clone.read(&mut recv_buf) => {
-                        match result {
-                            Ok(0) => continue,
-                            Ok(n) => {
-                                // T_frame_abort: discard partial frame if inter-byte gap
-                                // exceeds the spec limit (60 bit times).
-                                let now = tokio::time::Instant::now();
-                                if !frame_buf.is_empty() {
-                                    let gap = now.duration_since(last_byte_time);
-                                    if gap > tokio::time::Duration::from_micros(t_frame_abort_us) {
-                                        debug!(
-                                            "MS/TP: T_frame_abort exceeded ({gap:?}), discarding partial frame"
-                                        );
-                                        frame_buf.clear();
-                                    }
-                                }
-                                last_byte_time = now;
-
-                                // Prevent unbounded growth from malformed input:
-                                // check BEFORE extending to avoid a large allocation.
-                                if frame_buf.len() + n > MSTP_MAX_FRAME_BUF {
-                                    warn!(
-                                        "MS/TP: frame buffer would overflow ({} + {} bytes), resetting",
-                                        frame_buf.len(), n
-                                    );
-                                    frame_buf.clear();
-                                    continue;
-                                }
-                                frame_buf.extend_from_slice(&recv_buf[..n]);
-                            }
-                            Err(e) => {
-                                warn!("MS/TP serial read error: {}", e);
-                                break;
-                            }
-                        }
-
-                        // Try to find and decode frames
-                        loop {
-                            let preamble_pos = match find_preamble(&frame_buf) {
-                                Some(pos) => pos,
-                                None => {
-                                    frame_buf.clear();
-                                    break;
-                                }
-                            };
-
-                            // Discard bytes before preamble
-                            if preamble_pos > 0 {
-                                frame_buf.drain(..preamble_pos);
-                            }
-
-                            match decode_frame(&frame_buf) {
-                                Ok((frame, consumed)) => {
-                                    frame_buf.drain(..consumed);
-
-                                    // Process through state machine, collect
-                                    // frames under lock, drop before writing.
-                                    let mut node_guard = node.lock().await;
-                                    let response =
-                                        node_guard.handle_received_frame(&frame, &npdu_tx);
-                                    let mut pending_writes: Vec<Vec<u8>> = Vec::new();
-                                    if let Some(response) = response {
-                                        encode_buf.clear();
-                                        if let Err(e) = encode_frame(&mut encode_buf, &response) {
-                                            warn!("MS/TP encode error: {}", e);
-                                            drop(node_guard);
-                                            continue;
-                                        }
-                                        pending_writes.push(encode_buf.to_vec());
-                                    }
-
-                                    // If we got the token, use it
-                                    while node_guard.state == MasterState::UseToken
-                                        || node_guard.state == MasterState::DoneWithToken
-                                    {
-                                        // DoneWithToken: max_info_frames reached, pass token immediately
-                                        if node_guard.state == MasterState::DoneWithToken {
-                                            let token = node_guard.pass_token();
-                                            encode_buf.clear();
-                                            if let Err(e) = encode_frame(&mut encode_buf, &token) {
-                                                warn!("MS/TP encode error: {}", e);
-                                            } else {
-                                                pending_writes.push(encode_buf.to_vec());
-                                            }
-                                            break;
-                                        }
-                                        let frame_to_send = node_guard.use_token();
-                                        encode_buf.clear();
-                                        if let Err(e) = encode_frame(&mut encode_buf, &frame_to_send) {
-                                            warn!("MS/TP encode error: {}", e);
-                                            break;
-                                        }
-                                        pending_writes.push(encode_buf.to_vec());
-                                        // After sending DataExpectingReply, enter WaitForReply
-                                        if frame_to_send.frame_type
-                                            == FrameType::BACnetDataExpectingReply
-                                        {
-                                            node_guard.state = MasterState::WaitForReply;
-                                            break;
-                                        }
-                                        // After sending Token, we're done
-                                        if frame_to_send.frame_type == FrameType::Token {
-                                            break;
-                                        }
-                                    }
-
-                                    // Capture timeout before dropping lock
-                                    let timeout_ms = match node_guard.state {
-                                        MasterState::Idle => T_NO_TOKEN_MS,
-                                        MasterState::NoToken => T_NO_TOKEN_MS,
-                                        MasterState::PollForMaster => node_guard.t_slot_ms,
-                                        MasterState::WaitForReply => T_REPLY_TIMEOUT_MS,
-                                        MasterState::AnswerDataRequest => T_REPLY_DELAY_MS,
-                                        MasterState::PassToken => T_USAGE_TIMEOUT_MS,
-                                        MasterState::UseToken
-                                        | MasterState::DoneWithToken => T_USAGE_TIMEOUT_MS,
-                                    };
-                                    drop(node_guard);
-
-                                    // T_turnaround before transmitting
-                                    if !pending_writes.is_empty() {
-                                        tokio::time::sleep(tokio::time::Duration::from_micros(
-                                            t_turnaround_us,
-                                        ))
-                                        .await;
-                                    }
-                                    for frame_data in &pending_writes {
-                                        if let Err(e) = serial_clone.write(frame_data).await {
-                                            warn!("MS/TP write error: {}", e);
-                                            break;
-                                        }
-                                    }
-
-                                    sleep.as_mut().reset(
-                                        tokio::time::Instant::now()
-                                            + tokio::time::Duration::from_millis(timeout_ms),
-                                    );
-                                }
-                                Err(_) => {
-                                    // Incomplete frame or bad CRC, skip first preamble byte
-                                    if frame_buf.len() > 2 {
-                                        frame_buf.drain(..1);
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    // Branch 2: timeout
-                    () = &mut sleep => {
-                        let mut node_guard = node.lock().await;
-                        let mut pending_writes: Vec<Vec<u8>> = Vec::new();
-                        let timeout_ms = match node_guard.state {
-                            MasterState::Idle => {
-                                node_guard.state = MasterState::NoToken;
-                                node_guard.retry_token_count = 0;
-                                let ts = node_guard.config.this_station as u64;
-                                T_NO_TOKEN_MS + node_guard.t_slot_ms * ts
-                            }
-                            MasterState::NoToken => {
-                                // GenerateToken: send PFM to discover successor.
-                                let ts = node_guard.config.this_station;
-                                let pfm = MstpFrame {
-                                    frame_type: FrameType::PollForMaster,
-                                    destination: next_addr(ts, node_guard.config.max_master),
-                                    source: ts,
-                                    data: Bytes::new(),
-                                };
-                                encode_buf.clear();
-                                if let Ok(()) = encode_frame(&mut encode_buf, &pfm) {
-                                    pending_writes.push(encode_buf.to_vec());
-                                }
-                                node_guard.poll_station =
-                                    next_addr(ts, node_guard.config.max_master);
-                                node_guard.state = MasterState::PollForMaster;
-                                node_guard.poll_count = 0;
-                                node_guard.t_slot_ms
-                            }
-                            MasterState::PollForMaster => {
-                                // No reply to PFM, try next
-                                let frame_to_send = node_guard.poll_timeout();
-                                encode_buf.clear();
-                                if let Ok(()) = encode_frame(&mut encode_buf, &frame_to_send) {
-                                    pending_writes.push(encode_buf.to_vec());
-                                }
-                                if node_guard.state == MasterState::PollForMaster {
-                                    node_guard.t_slot_ms
-                                } else {
-                                    T_USAGE_TIMEOUT_MS
-                                }
-                            }
-                            MasterState::WaitForReply => {
-                                // ReplyTimeout: enter DoneWithToken.
-                                node_guard.expected_reply_source = None;
-                                node_guard.frame_count = node_guard.config.max_info_frames;
-                                node_guard.state = MasterState::DoneWithToken;
-                                // Fall through to DoneWithToken handling on next iteration
-                                T_USAGE_TIMEOUT_MS
-                            }
-                            MasterState::AnswerDataRequest => {
-                                let dest = node_guard.pending_reply_source.unwrap_or(BROADCAST_MAC);
-                                // Check if the application layer sent a reply via the channel.
-                                let reply_data = node_guard.reply_rx.take().and_then(|mut rx| rx.try_recv().ok());
-                                if let Some(data) = reply_data {
-                                    // Send the reply as DataNotExpectingReply
-                                    let reply_frame = MstpFrame {
-                                        frame_type: FrameType::BACnetDataNotExpectingReply,
-                                        destination: dest,
-                                        source: node_guard.config.this_station,
-                                        data,
-                                    };
-                                    encode_buf.clear();
-                                    if let Ok(()) = encode_frame(&mut encode_buf, &reply_frame) {
-                                        pending_writes.push(encode_buf.to_vec());
-                                    }
-                                } else {
-                                    // No reply in time, send ReplyPostponed
-                                    let rp = MstpFrame {
-                                        frame_type: FrameType::ReplyPostponed,
-                                        destination: dest,
-                                        source: node_guard.config.this_station,
-                                        data: Bytes::new(),
-                                    };
-                                    encode_buf.clear();
-                                    if let Ok(()) = encode_frame(&mut encode_buf, &rp) {
-                                        pending_writes.push(encode_buf.to_vec());
-                                    }
-                                }
-                                node_guard.pending_reply_source = None;
-                                node_guard.state = MasterState::Idle;
-                                T_USAGE_TIMEOUT_MS
-                            }
-                            MasterState::PassToken => {
-                                if let Some(frame) = node_guard.pass_token_timeout() {
-                                    encode_buf.clear();
-                                    if let Ok(()) = encode_frame(&mut encode_buf, &frame) {
-                                        pending_writes.push(encode_buf.to_vec());
-                                    }
-                                }
-                                match node_guard.state {
-                                    MasterState::PassToken => T_USAGE_TIMEOUT_MS,
-                                    MasterState::NoToken => {
-                                        // Per spec Clause 9.5.6: T_no_token + T_slot * TS
-                                        let ts = node_guard.config.this_station as u64;
-                                        T_NO_TOKEN_MS + node_guard.t_slot_ms * ts
-                                    }
-                                    MasterState::UseToken => T_USAGE_TIMEOUT_MS,
-                                    _ => T_USAGE_TIMEOUT_MS,
-                                }
-                            }
-                            MasterState::UseToken
-                            | MasterState::DoneWithToken => {
-                                // Should not typically timeout in UseToken/DoneWithToken;
-                                // pass the token and treat as idle
-                                let token = node_guard.pass_token();
-                                encode_buf.clear();
-                                if let Ok(()) = encode_frame(&mut encode_buf, &token) {
-                                    pending_writes.push(encode_buf.to_vec());
-                                }
-                                T_USAGE_TIMEOUT_MS
-                            }
-                        };
-                        drop(node_guard);
-
-                        // T_turnaround before transmitting
-                        if !pending_writes.is_empty() {
-                            tokio::time::sleep(tokio::time::Duration::from_micros(
-                                t_turnaround_us,
-                            ))
-                            .await;
-                        }
-                        for frame_data in &pending_writes {
-                            if let Err(e) = serial_clone.write(frame_data).await {
-                                warn!("MS/TP write error: {}", e);
-                                break;
-                            }
-                        }
-
-                        sleep.as_mut().reset(
-                            tokio::time::Instant::now()
-                                + tokio::time::Duration::from_millis(timeout_ms),
-                        );
-                    }
-                }
+        // The thread and its settings come first: if they fail, the serial
+        // port stays here for another try.
+        let (dedicated_runtime, status) = match &self.execution_mode {
+            MstpExecutionMode::Tokio => (None, MstpExecutionStatus::default()),
+            MstpExecutionMode::DedicatedThread(thread) => {
+                let (runtime, status) = DedicatedRuntime::new(thread.clone()).await?;
+                (Some(runtime), status)
             }
-        });
+        };
+        let serial = self.serial.take().ok_or_else(not_started)?;
 
-        self.recv_task = Some(task);
+        let (npdu_tx, npdu_rx) = mpsc::channel(NPDU_CHANNEL_CAPACITY);
+        let queues = SharedQueues::new(self.config.extended_frames);
+        let clock = tokio_clock();
+        let task = Task {
+            serial,
+            config,
+            queues: queues.clone(),
+            clock,
+            npdus: npdu_tx,
+            counts: self.diagnostics.counters.clone(),
+            transmit_pad: self.config.transmit_latency_pad,
+            tap: self.frame_tap.clone(),
+        };
+        let task = match &dedicated_runtime {
+            Some(runtime) => runtime.handle.spawn(task.run()),
+            None => tokio::spawn(task.run()),
+        };
+        self.dedicated_runtime = dedicated_runtime;
+        self.diagnostics.counters.publish_execution(status);
+        self.task = Some(task);
+        self.link = Some(Link {
+            queues,
+            clock,
+            queue_max_age: config.queue_max_age,
+        });
         Ok(npdu_rx)
     }
 
     async fn stop(&mut self) -> Result<(), Error> {
-        if let Some(task) = self.recv_task.take() {
+        if let Some(task) = self.task.take() {
             task.abort();
             let _ = task.await;
         }
-        // Clear the node's queue to prevent stale sends after stop
-        if let Some(ref node) = self.node {
-            let mut n = node.lock().await;
-            n.tx_queue.clear();
-            n.state = MasterState::Idle;
-            n.expected_reply_source = None;
+        if let Some(runtime) = self.dedicated_runtime.take() {
+            runtime.stop().await;
         }
+        // Queued NPDUs go with the task; later sends are refused.
+        self.link = None;
         Ok(())
     }
 
+    fn abort(&mut self) {
+        self.abort_task_and_release_state();
+    }
+
     async fn send_unicast(&self, npdu: &[u8], mac: &[u8]) -> Result<(), Error> {
-        if mac.len() != 1 {
+        let [destination] = mac else {
             return Err(Error::Encoding(format!(
                 "MS/TP MAC must be 1 byte, got {}",
                 mac.len()
             )));
-        }
-        let dest = mac[0];
-        if let Some(ref node) = self.node {
-            let mut node = node.lock().await;
-            node.queue_npdu(dest, Bytes::copy_from_slice(npdu))?;
-            Ok(())
-        } else {
-            Err(Error::Transport(std::io::Error::new(
-                std::io::ErrorKind::NotConnected,
-                "MS/TP transport not started",
-            )))
-        }
+        };
+        self.enqueue(*destination, npdu)
     }
 
     async fn send_broadcast(&self, npdu: &[u8]) -> Result<(), Error> {
-        if let Some(ref node) = self.node {
-            let mut node = node.lock().await;
-            node.queue_npdu(BROADCAST_MAC, Bytes::copy_from_slice(npdu))?;
-            Ok(())
-        } else {
-            Err(Error::Transport(std::io::Error::new(
-                std::io::ErrorKind::NotConnected,
-                "MS/TP transport not started",
-            )))
+        self.enqueue(BROADCAST_MAC, npdu)
+    }
+
+    /// Turns on extended frames, which Clause 9.3 requires of a routing
+    /// node, unless the transport has started already.
+    fn prepare_for_routing(&mut self) {
+        if self.serial.is_some() {
+            self.config.extended_frames = true;
         }
+    }
+
+    /// [`MstpConfig::max_apdu_length`]: 1476 with extended frames, 480
+    /// without.
+    fn local_receive_apdu_capacity(&self) -> u16 {
+        self.config.max_apdu_length()
     }
 
     fn local_mac(&self) -> &[u8] {
         &self.local_mac
     }
 
-    fn max_apdu_length(&self) -> u16 {
-        480
+    /// [`MstpConfig::max_apdu_length`], as for the receive capacity.
+    fn egress_apdu_limit(&self) -> u16 {
+        self.config.max_apdu_length()
+    }
+
+    /// [`MstpConfig::max_npdu_length`] both ways: 1497 octets with extended
+    /// frames, 501 without.
+    fn max_npdu(&self) -> bacnet_npdu::NpduLimits {
+        let octets = u16::try_from(self.config.max_npdu_length()).unwrap_or(u16::MAX);
+        bacnet_npdu::NpduLimits::both(octets)
+    }
+
+    fn is_broadcast_mac(&self, mac: &[u8]) -> bool {
+        mac == [BROADCAST_MAC]
+    }
+
+    fn group_destinations(&self) -> crate::port::GroupDestinations {
+        crate::port::GroupDestinations::new(|mac| mac == [BROADCAST_MAC])
+    }
+}
+
+impl<S: SerialPort> Drop for MstpTransport<S> {
+    fn drop(&mut self) {
+        self.abort_task_and_release_state();
     }
 }
 
@@ -435,9 +353,21 @@ impl<S: SerialPort> TransportPort for MstpTransport<S> {
 // ---------------------------------------------------------------------------
 
 /// In-memory loopback serial port for unit testing.
+///
+/// [`Self::pair`] connects two ports: what one writes, the other reads, in
+/// whole writes (an empty write delivers nothing, and a read always returns
+/// at least one octet). Writes are delivered at once, so a frame takes no
+/// time on this "wire"; the transport times it by the baud rate (see the
+/// [module docs](super)). By default a port does not hear its own writes;
+/// [`Self::with_echo`] makes it hear them, as a transceiver whose receiver
+/// stays on does.
 pub struct LoopbackSerial {
     rx: Mutex<mpsc::Receiver<Vec<u8>>>,
     tx: mpsc::Sender<Vec<u8>>,
+    /// This port's own receive channel, for its echo. Weak, so that a port
+    /// still sees its peer go away.
+    own: mpsc::WeakSender<Vec<u8>>,
+    echo: Echo,
     /// Leftover bytes from a previous read that didn't fit in the caller's buffer.
     leftover: Mutex<Vec<u8>>,
 }
@@ -447,31 +377,59 @@ impl LoopbackSerial {
     pub fn pair() -> (Self, Self) {
         let (tx_a, rx_b) = mpsc::channel(64);
         let (tx_b, rx_a) = mpsc::channel(64);
+        let own_a = tx_b.downgrade();
+        let own_b = tx_a.downgrade();
         (
             Self {
                 rx: Mutex::new(rx_a),
                 tx: tx_a,
+                own: own_a,
+                echo: Echo::None,
                 leftover: Mutex::new(Vec::new()),
             },
             Self {
                 rx: Mutex::new(rx_b),
                 tx: tx_b,
+                own: own_b,
+                echo: Echo::None,
                 leftover: Mutex::new(Vec::new()),
             },
         )
+    }
+
+    /// Set whether this port hears its own writes. With [`Echo::Full`] each
+    /// write is delivered to this port's own reader first, then to the peer;
+    /// its grace is what the port reports to the transport.
+    pub fn with_echo(mut self, echo: Echo) -> Self {
+        self.echo = echo;
+        self
     }
 }
 
 impl SerialPort for LoopbackSerial {
     async fn write(&self, data: &[u8]) -> Result<(), Error> {
+        if matches!(self.echo, Echo::Full { .. })
+            && let Some(own) = self.own.upgrade()
+        {
+            own.send(data.to_vec())
+                .await
+                .map_err(|_| Error::Encoding("loopback echo failed".into()))?;
+        }
         self.tx
             .send(data.to_vec())
             .await
             .map_err(|_| Error::Encoding("loopback write failed".into()))
     }
 
+    async fn drain(&self) -> Result<(), Error> {
+        // In-memory writes are delivered before returning; there is no UART.
+        Ok(())
+    }
+
     async fn read(&self, buf: &mut [u8]) -> Result<usize, Error> {
-        // Serve leftover bytes first
+        // Hold the remainder's lock across the receive, so nothing taken off
+        // the channel waits on a later await: a read dropped at any await
+        // point loses no data.
         let mut leftover = self.leftover.lock().await;
         if !leftover.is_empty() {
             let len = leftover.len().min(buf.len());
@@ -479,41 +437,118 @@ impl SerialPort for LoopbackSerial {
             leftover.drain(..len);
             return Ok(len);
         }
-        drop(leftover);
-
         let mut rx = self.rx.lock().await;
-        match rx.recv().await {
-            Some(data) => {
-                let len = data.len().min(buf.len());
-                buf[..len].copy_from_slice(&data[..len]);
-                // Buffer excess bytes for next read
-                if data.len() > buf.len() {
-                    let mut leftover = self.leftover.lock().await;
-                    leftover.extend_from_slice(&data[buf.len()..]);
+        loop {
+            match rx.recv().await {
+                // An empty write puts nothing on the line, and a read that
+                // returns nothing would mean the end of it.
+                Some(data) if data.is_empty() => {}
+                Some(data) => {
+                    let len = data.len().min(buf.len());
+                    buf[..len].copy_from_slice(&data[..len]);
+                    // Keep what did not fit for the next read.
+                    leftover.extend_from_slice(&data[len..]);
+                    return Ok(len);
                 }
-                Ok(len)
+                None => return Err(Error::Encoding("loopback channel closed".into())),
             }
-            None => Err(Error::Encoding("loopback channel closed".into())),
         }
+    }
+
+    fn echo(&self) -> Echo {
+        self.echo
     }
 }
 
-// ---------------------------------------------------------------------------
-// NoSerial: zero-sized SerialPort for non-MS/TP contexts
-// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod abort_tests {
+    use std::future::pending;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
 
-/// A serial port implementation that always errors.
-///
-/// Used to satisfy the `AnyTransport<S>` generic when MS/TP is not needed
-/// (e.g., in Python bindings where serial access isn't exposed).
-pub struct NoSerial;
+    use super::*;
 
-impl SerialPort for NoSerial {
-    async fn write(&self, _data: &[u8]) -> Result<(), Error> {
-        Err(Error::Encoding("NoSerial: MS/TP not available".into()))
+    struct ExclusiveSerial(Arc<AtomicBool>);
+
+    impl ExclusiveSerial {
+        fn open(in_use: Arc<AtomicBool>) -> Option<Self> {
+            in_use
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .ok()
+                .map(|_| Self(in_use))
+        }
     }
 
-    async fn read(&self, _buf: &mut [u8]) -> Result<usize, Error> {
-        Err(Error::Encoding("NoSerial: MS/TP not available".into()))
+    impl Drop for ExclusiveSerial {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+
+    impl SerialPort for ExclusiveSerial {
+        async fn write(&self, _data: &[u8]) -> Result<(), Error> {
+            Ok(())
+        }
+
+        async fn read(&self, _buf: &mut [u8]) -> Result<usize, Error> {
+            pending().await
+        }
+    }
+
+    async fn reopen(in_use: &Arc<AtomicBool>) -> ExclusiveSerial {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let Some(serial) = ExclusiveSerial::open(in_use.clone()) {
+                    break serial;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("aborted receive task retained the serial resource")
+    }
+
+    #[tokio::test]
+    async fn abort_takes_task_and_releases_serial_for_reopen() {
+        let in_use = Arc::new(AtomicBool::new(false));
+        let serial = ExclusiveSerial::open(in_use.clone()).unwrap();
+        let mut transport = MstpTransport::new(serial, MstpConfig::default());
+        let _rx = transport.start().await.unwrap();
+        assert!(ExclusiveSerial::open(in_use.clone()).is_none());
+
+        transport.abort();
+        assert!(transport.task.is_none());
+        assert!(transport.link.is_none());
+        assert!(transport.send_broadcast(&[1, 0]).await.is_err());
+        drop(reopen(&in_use).await);
+        assert!(!in_use.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn drop_aborts_task_and_releases_serial_for_reopen() {
+        let in_use = Arc::new(AtomicBool::new(false));
+        let serial = ExclusiveSerial::open(in_use.clone()).unwrap();
+        let mut transport = MstpTransport::new(serial, MstpConfig::default());
+        let _rx = transport.start().await.unwrap();
+
+        drop(transport);
+        drop(reopen(&in_use).await);
+        assert!(!in_use.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_refused_configuration_keeps_the_serial_port() {
+        let in_use = Arc::new(AtomicBool::new(false));
+        let serial = ExclusiveSerial::open(in_use.clone()).unwrap();
+        let config = MstpConfig {
+            this_station: 9,
+            max_master: 7,
+            ..MstpConfig::default()
+        };
+        let mut transport = MstpTransport::new(serial, config);
+        let error = transport.start().await.unwrap_err();
+        assert!(error.to_string().contains("exceeds configured max_master"));
+        assert!(transport.serial.is_some(), "the serial port was consumed");
     }
 }

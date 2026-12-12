@@ -1,12 +1,12 @@
 //! UL 2900-1 / UL 2900-2-2 malformed-input & fuzz harnesses for BACnet transport, NPDU, APDU, and services.
 
 use bacnet_encoding::apdu::decode_apdu;
+use bacnet_encoding::constructed::decode_event_notification;
 use bacnet_encoding::npdu::decode_npdu;
 use bacnet_encoding::primitives::decode_application_value;
 use bacnet_encoding::tags::decode_tag;
 use bacnet_services::alarm_event::{
-    AcknowledgeAlarmRequest, EventNotificationRequest, GetEventInformationAck,
-    GetEventInformationRequest,
+    AcknowledgeAlarmRequest, GetEventInformationAck, GetEventInformationRequest,
 };
 use bacnet_services::cov::{
     COVNotificationRequest, SubscribeCOVPropertyRequest, SubscribeCOVRequest,
@@ -28,7 +28,7 @@ use bacnet_services::wpm::WritePropertyMultipleRequest;
 use bacnet_services::write_property::WritePropertyRequest;
 use bacnet_transport::bbmd::decode_fdt;
 use bacnet_transport::bvll::decode_bvll;
-use bacnet_transport::mstp_frame::decode_frame as decode_mstp_frame;
+use bacnet_transport::mstp::codec::decode_frame as decode_mstp_frame;
 use bacnet_transport::sc_frame::decode_sc_message;
 use bytes::Bytes;
 
@@ -36,7 +36,7 @@ use bytes::Bytes;
 pub fn fuzz_decode_npdu_apdu(data: &[u8]) {
     let raw = Bytes::copy_from_slice(data);
     if let Ok(npdu) = decode_npdu(raw.clone()) {
-        if !npdu.is_network_message {
+        if !npdu.is_network_message() {
             let _ = decode_apdu(npdu.payload);
         }
     }
@@ -61,7 +61,7 @@ pub fn fuzz_decode_services(data: &[u8]) {
     let _ = GetEventInformationRequest::decode(data);
     let _ = GetEventInformationAck::decode(data);
     let _ = AcknowledgeAlarmRequest::decode(data);
-    let _ = EventNotificationRequest::decode(data);
+    let _ = decode_event_notification(data);
     let _ = DeviceCommunicationControlRequest::decode(data);
     let _ = ReinitializeDeviceRequest::decode(data);
     let _ = TimeSynchronizationRequest::decode(data);
