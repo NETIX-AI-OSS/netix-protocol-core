@@ -72,17 +72,23 @@ mod tests {
         assert!(run_async(sender.clone(), async {}));
         assert!(receiver.try_recv().is_err());
 
-        for (trigger, expected) in [
-            (
-                Box::new(|| panic!("boom")) as Box<dyn FnOnce() + Send>,
-                "boom",
-            ),
-            (
-                Box::new(|| std::panic::panic_any(String::from("string boom"))),
-                "string boom",
-            ),
-            (Box::new(|| std::panic::panic_any(42_u64)), "unknown panic"),
-        ] {
+        fn panic_str() {
+            panic!("boom");
+        }
+        fn panic_string() {
+            std::panic::panic_any(String::from("string boom"));
+        }
+        fn panic_unknown() {
+            std::panic::panic_any(42_u64);
+        }
+
+        let cases: [(fn(), &str); 3] = [
+            (panic_str, "boom"),
+            (panic_string, "string boom"),
+            (panic_unknown, "unknown panic"),
+        ];
+
+        for (trigger, expected) in cases {
             let completed = run_async(sender.clone(), async move { trigger() });
             assert!(!completed);
             let log_event = receiver.try_recv().unwrap();

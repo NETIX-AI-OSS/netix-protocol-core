@@ -937,6 +937,12 @@ mod tests {
         let path = blocker.join("config.toml");
         let err = save_to_path(&path, &AppConfig::default()).unwrap_err();
         assert!(format!("{err:#}").contains("failed to create"));
+
+        // Targeting an existing directory makes fs::write fail with context.
+        let dir_target = temp.path().join("existing_dir");
+        fs::create_dir(&dir_target).unwrap();
+        let err = save_to_path(&dir_target, &AppConfig::default()).unwrap_err();
+        assert!(format!("{err:#}").contains("failed to write"));
     }
 
     #[test]
