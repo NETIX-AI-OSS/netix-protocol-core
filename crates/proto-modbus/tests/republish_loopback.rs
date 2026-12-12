@@ -62,36 +62,12 @@ fn sim_config() -> SimulatorConfig {
 #[tokio::test]
 async fn republisher_polls_simulator_over_modbus() {
     let port = 15510u16;
+    let (cancel, serve) = serve_sim(port, Addressing::new()).await;
 
-    // Start the Modbus simulator adapter.
-    let sim = Arc::new(Mutex::new(Simulation::new(&sim_config()).unwrap()));
-    let cancel = CancellationToken::new();
-    let mut sim_registry = SimRegistry::new();
-    proto_modbus::register_sim(&mut sim_registry);
-    let sim_factory = sim_registry.get("modbus").unwrap();
-    let adapter = sim_factory(&Addressing::new()).unwrap();
-    let ctx = SimServeContext {
-        sim: Arc::clone(&sim),
-        metrics: Arc::new(AppMetrics::new()),
-        log: None,
-        port,
-        options: Addressing::new(),
-        cancel: cancel.clone(),
-    };
-    let serve = tokio::spawn(async move {
-        let _ = adapter.serve(ctx).await;
-    });
-    tokio::time::sleep(Duration::from_millis(400)).await;
-
-    // Build the republish adapter and a point addressing the analog as f32.
     let mut rep_registry = RepublishRegistry::new();
     proto_modbus::register_republish(&mut rep_registry);
     let proto = rep_registry.build("modbus").unwrap();
-
-    let mut conn = Addressing::new();
-    conn.insert("host".into(), serde_json::json!("127.0.0.1"));
-    conn.insert("port".into(), serde_json::json!(port));
-    conn.insert("unit_id".into(), serde_json::json!(1));
+    let conn = loopback_conn(port);
 
     // Analog point => input registers 0..2 as big-endian f32 (per the sim layout).
     let mut point = PointConfig {
@@ -133,7 +109,7 @@ async fn republisher_polls_simulator_over_modbus() {
     let _ = serve.await;
 }
 
-/// Serves the simulator on `port` with these protocol options; returns the cancel token and the serve task.
+/// Serves the simulator on `port` with these protocol options; waits until TCP is accepting.
 async fn serve_sim(
     port: u16,
     options: Addressing,
@@ -154,7 +130,16 @@ async fn serve_sim(
     let serve = tokio::spawn(async move {
         let _ = adapter.serve(ctx).await;
     });
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("Modbus simulator did not start listening");
     (cancel, serve)
 }
 

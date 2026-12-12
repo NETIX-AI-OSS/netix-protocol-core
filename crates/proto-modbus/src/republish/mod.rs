@@ -493,35 +493,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn empty_register_response_is_an_error_not_a_panic() {
-        for datatype in ["u32", "i32", "f32"] {
-            assert!(decode(&[], datatype, "big").is_err());
+    fn decode_handles_all_datatypes_word_orders_and_errors() {
+        let f_bits = 42.5f32.to_bits();
+        let (f_hi, f_lo) = ((f_bits >> 16) as u16, (f_bits & 0xFFFF) as u16);
+        let u_bits: u32 = 1_000_003;
+        let (u_hi, u_lo) = ((u_bits >> 16) as u16, (u_bits & 0xFFFF) as u16);
+
+        let cases: &[(&[u16], &str, &str, f64)] = &[
+            (&[0x0005], "u16", "big", 5.0),
+            (&[0xFFFF], "i16", "big", -1.0),
+            (&[u_hi, u_lo], "u32", "big", 1_000_003.0),
+            (&[u_lo, u_hi], "u32", "little", 1_000_003.0),
+            (&[0xFFFF, 0xFFFF], "i32", "big", -1.0),
+            (&[0xFFFE, 0xFFFF], "i32", "little", -2.0),
+            (&[f_hi, f_lo], "f32", "big", 42.5),
+            (&[f_lo, f_hi], "f32", "little", 42.5),
+        ];
+        for (regs, datatype, order, expected) in cases {
+            assert_eq!(
+                decode(regs, datatype, order).unwrap(),
+                *expected,
+                "{datatype}/{order}"
+            );
         }
-    }
 
-    #[test]
-    fn decode_f32_big_and_little() {
-        let bits = 42.5f32.to_bits();
-        let hi = (bits >> 16) as u16;
-        let lo = (bits & 0xFFFF) as u16;
-        assert_eq!(decode(&[hi, lo], "f32", "big").unwrap(), 42.5);
-        assert_eq!(decode(&[lo, hi], "f32", "little").unwrap(), 42.5);
-    }
-
-    #[test]
-    fn decode_signed_16() {
-        assert_eq!(decode(&[0xFFFF], "i16", "big").unwrap(), -1.0);
-        assert_eq!(decode(&[0x0005], "u16", "big").unwrap(), 5.0);
-    }
-
-    #[test]
-    fn decode_u32_and_i32_word_orders() {
-        let bits: u32 = 1_000_003;
-        let hi = (bits >> 16) as u16;
-        let lo = (bits & 0xFFFF) as u16;
-        assert_eq!(decode(&[hi, lo], "u32", "big").unwrap(), 1_000_003.0);
-        assert_eq!(decode(&[lo, hi], "u32", "little").unwrap(), 1_000_003.0);
-        assert_eq!(decode(&[0xFFFF, 0xFFFF], "i32", "big").unwrap(), -1.0);
+        for datatype in ["u16", "i16", "u32", "i32", "f32"] {
+            assert!(decode(&[], datatype, "big").is_err(), "empty {datatype}");
+        }
+        assert!(decode(&[1, 2], "bcd", "big").is_err());
     }
 }
 

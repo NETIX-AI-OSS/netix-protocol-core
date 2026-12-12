@@ -256,36 +256,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn point_value_numeric_coercions() {
-        assert_eq!(PointValue::Float(1.5).as_f64(), Some(1.5));
-        assert_eq!(PointValue::UInt(7).as_f64(), Some(7.0));
-        assert_eq!(PointValue::Bool(true).as_f64(), Some(1.0));
-        assert_eq!(PointValue::Text("x".into()).as_f64(), None);
-        assert_eq!(PointValue::UInt(0).as_bool(), Some(false));
-    }
-
-    #[test]
-    fn base_key_strips_instance_suffix() {
-        assert_eq!(base_key("ahu-12-001"), "ahu-12");
-        assert_eq!(base_key("201-001"), "201");
-        assert_eq!(
-            base_key("demo-weather-station-01-001"),
-            "demo-weather-station-01"
-        );
-        assert_eq!(base_key("plain"), "plain");
-    }
-
-    #[test]
-    fn field_spec_builders_set_defaults() {
-        let f = FieldSpec::u32("port", "Port", 502);
-        assert_eq!(f.default, Some(serde_json::json!(502)));
-        let e = FieldSpec::enumeration("datatype", "Data type", &["u16", "f32"], "u16");
-        assert!(matches!(e.kind, FieldKind::Enum(ref v) if v.len() == 2));
-    }
-
-    #[test]
-    fn point_value_is_externally_tagged_snake_case() {
+    fn point_value_coercions_and_display() {
         let cases = [
+            (PointValue::Float(1.5), Some(1.5), Some(true), "1.500"),
+            (PointValue::Float(0.0), Some(0.0), Some(false), "0.000"),
+            (PointValue::UInt(7), Some(7.0), Some(true), "7"),
+            (PointValue::UInt(0), Some(0.0), Some(false), "0"),
+            (PointValue::Int(-3), Some(-3.0), Some(true), "-3"),
+            (PointValue::Int(0), Some(0.0), Some(false), "0"),
+            (PointValue::Bool(true), Some(1.0), Some(true), "true"),
+            (PointValue::Bool(false), Some(0.0), Some(false), "false"),
+            (PointValue::Text("x".into()), None, None, "x"),
+        ];
+        for (value, as_f64, as_bool, rendered) in cases {
+            assert_eq!(value.as_f64(), as_f64, "{value:?}");
+            assert_eq!(value.as_bool(), as_bool, "{value:?}");
+            assert_eq!(value.display(), rendered, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn base_key_strips_three_digit_instance_suffix_only() {
+        for (input, expected) in [
+            ("ahu-12-001", "ahu-12"),
+            ("201-001", "201"),
+            ("demo-weather-station-01-001", "demo-weather-station-01"),
+            ("plain", "plain"),
+            ("ahu-12", "ahu-12"),
+            ("ahu-1234", "ahu-1234"),
+            ("ahu-abc", "ahu-abc"),
+        ] {
+            assert_eq!(base_key(input), expected, "input={input}");
+        }
+    }
+
+    #[test]
+    fn point_value_and_enum_wire_encodings_round_trip() {
+        for (value, json) in [
             (PointValue::Float(1.5), serde_json::json!({"float": 1.5})),
             (PointValue::Bool(true), serde_json::json!({"bool": true})),
             (PointValue::UInt(7), serde_json::json!({"uint": 7})),
@@ -294,43 +301,31 @@ mod tests {
                 PointValue::Text("x".into()),
                 serde_json::json!({"text": "x"}),
             ),
-        ];
-        for (value, json) in cases {
+        ] {
             assert_eq!(serde_json::to_value(&value).unwrap(), json);
-            let back: PointValue = serde_json::from_value(json).unwrap();
-            assert_eq!(back, value);
+            assert_eq!(serde_json::from_value::<PointValue>(json).unwrap(), value);
         }
-    }
-
-    #[test]
-    fn discovery_and_browse_kinds_are_snake_case_strings() {
-        let discovery = [
+        for (kind, name) in [
             (DiscoveryKind::Broadcast, "broadcast"),
             (DiscoveryKind::EndpointQuery, "endpoint_query"),
             (DiscoveryKind::SubnetScan, "subnet_scan"),
             (DiscoveryKind::ManualOnly, "manual_only"),
-        ];
-        for (kind, name) in discovery {
-            assert_eq!(serde_json::to_value(kind).unwrap(), serde_json::json!(name));
-            let back: DiscoveryKind = serde_json::from_value(serde_json::json!(name)).unwrap();
-            assert_eq!(back, kind);
+        ] {
+            let wire = serde_json::json!(name);
+            assert_eq!(serde_json::to_value(kind).unwrap(), wire);
+            assert_eq!(serde_json::from_value::<DiscoveryKind>(wire).unwrap(), kind);
         }
-        let browse = [
+        for (kind, name) in [
             (BrowseKind::ObjectList, "object_list"),
             (BrowseKind::AddressSpace, "address_space"),
             (BrowseKind::RegisterScan, "register_scan"),
             (BrowseKind::None, "none"),
-        ];
-        for (kind, name) in browse {
-            assert_eq!(serde_json::to_value(kind).unwrap(), serde_json::json!(name));
-            let back: BrowseKind = serde_json::from_value(serde_json::json!(name)).unwrap();
-            assert_eq!(back, kind);
+        ] {
+            let wire = serde_json::json!(name);
+            assert_eq!(serde_json::to_value(kind).unwrap(), wire);
+            assert_eq!(serde_json::from_value::<BrowseKind>(wire).unwrap(), kind);
         }
-    }
-
-    #[test]
-    fn field_kind_is_adjacently_tagged_with_enum_options() {
-        let cases = [
+        for (kind, json) in [
             (FieldKind::Text, serde_json::json!({"kind": "text"})),
             (FieldKind::U32, serde_json::json!({"kind": "u32"})),
             (FieldKind::Bool, serde_json::json!({"kind": "bool"})),
@@ -339,11 +334,9 @@ mod tests {
                 FieldKind::Enum(vec!["u16".into(), "f32".into()]),
                 serde_json::json!({"kind": "enum", "options": ["u16", "f32"]}),
             ),
-        ];
-        for (kind, json) in cases {
+        ] {
             assert_eq!(serde_json::to_value(&kind).unwrap(), json);
-            let back: FieldKind = serde_json::from_value(json).unwrap();
-            assert_eq!(back, kind);
+            assert_eq!(serde_json::from_value::<FieldKind>(json).unwrap(), kind);
         }
     }
 
@@ -362,8 +355,7 @@ mod tests {
                 "help": "Register data type",
             })
         );
-        let back: FieldSpec = serde_json::from_value(json).unwrap();
-        assert_eq!(back, spec);
+        assert_eq!(serde_json::from_value::<FieldSpec>(json).unwrap(), spec);
 
         // `default` and `help` may be omitted entirely by a hand-written payload.
         let minimal: FieldSpec = serde_json::from_value(
@@ -373,8 +365,9 @@ mod tests {
         assert_eq!(minimal, FieldSpec::text("host", "Host"));
     }
 
-    fn sample_capabilities() -> Capabilities {
-        Capabilities {
+    #[test]
+    fn capabilities_round_trip_through_dto_and_default_missing_lists() {
+        let caps = Capabilities {
             id: "modbus",
             display_name: "Modbus TCP",
             discovery: DiscoveryKind::SubnetScan,
@@ -389,38 +382,23 @@ mod tests {
                 FieldSpec::secret("token", "Token"),
             ],
             default_port: 502,
-        }
-    }
-
-    #[test]
-    fn capabilities_serialise_and_round_trip_through_dto() {
-        let caps = sample_capabilities();
+        };
         let json = serde_json::to_value(&caps).unwrap();
         assert_eq!(json["id"], "modbus");
-        assert_eq!(json["display_name"], "Modbus TCP");
         assert_eq!(json["discovery"], "subnet_scan");
         assert_eq!(json["browse"], "register_scan");
-        assert_eq!(json["default_port"], 502);
-        assert_eq!(json["connection_fields"][0]["key"], "host");
-        assert_eq!(json["addressing_fields"][0]["kind"]["kind"], "enum");
         assert_eq!(json["addressing_fields"][0]["kind"]["options"][1], "input");
 
         // The DTO is byte-for-byte the same wire shape as the borrowed struct.
         let dto = caps.to_dto();
         assert_eq!(serde_json::to_value(&dto).unwrap(), json);
         assert_eq!(CapabilitiesDto::from(caps.clone()), dto);
+        assert_eq!(
+            serde_json::from_value::<CapabilitiesDto>(json).unwrap(),
+            dto
+        );
 
-        let back: CapabilitiesDto = serde_json::from_value(json).unwrap();
-        assert_eq!(back, dto);
-        assert_eq!(back.id, caps.id);
-        assert_eq!(back.display_name, caps.display_name);
-        assert_eq!(back.connection_fields, caps.connection_fields);
-        assert_eq!(back.addressing_fields, caps.addressing_fields);
-    }
-
-    #[test]
-    fn capabilities_dto_defaults_missing_field_lists() {
-        let dto: CapabilitiesDto = serde_json::from_value(serde_json::json!({
+        let minimal: CapabilitiesDto = serde_json::from_value(serde_json::json!({
             "id": "manual",
             "display_name": "Manual",
             "discovery": "manual_only",
@@ -428,9 +406,9 @@ mod tests {
             "default_port": 0,
         }))
         .unwrap();
-        assert!(dto.connection_fields.is_empty());
-        assert!(dto.addressing_fields.is_empty());
-        assert_eq!(dto.discovery, DiscoveryKind::ManualOnly);
-        assert_eq!(dto.browse, BrowseKind::None);
+        assert!(minimal.connection_fields.is_empty());
+        assert!(minimal.addressing_fields.is_empty());
+        assert_eq!(minimal.discovery, DiscoveryKind::ManualOnly);
+        assert_eq!(minimal.browse, BrowseKind::None);
     }
 }

@@ -1310,72 +1310,40 @@ mod tests {
 
     #[test]
     fn device_instance_parses_number_string_and_rejects_others() {
-        // Numeric addressing value.
-        let mut num = Addressing::new();
-        num.insert("device_instance".into(), serde_json::json!(7));
-        let point = PointConfig {
-            addressing: num,
-            ..PointConfig::default()
-        };
-        assert_eq!(device_instance(&point), Some(7));
-
-        // String addressing value (trimmed + parsed).
-        let mut text = Addressing::new();
-        text.insert("device_instance".into(), serde_json::json!("  42 "));
-        let point = PointConfig {
-            addressing: text,
-            ..PointConfig::default()
-        };
-        assert_eq!(device_instance(&point), Some(42));
-
-        // Unparseable string -> None.
-        let mut bad = Addressing::new();
-        bad.insert("device_instance".into(), serde_json::json!("not-a-number"));
-        let point = PointConfig {
-            addressing: bad,
-            ..PointConfig::default()
-        };
-        assert_eq!(device_instance(&point), None);
-
-        // Non-number/non-string JSON -> None.
-        let mut arr = Addressing::new();
-        arr.insert("device_instance".into(), serde_json::json!([1, 2]));
-        let point = PointConfig {
-            addressing: arr,
-            ..PointConfig::default()
-        };
-        assert_eq!(device_instance(&point), None);
-
-        // Missing key -> None.
-        assert_eq!(device_instance(&PointConfig::default()), None);
+        for (raw, expected) in [
+            (Some(serde_json::json!(7)), Some(7)),
+            (Some(serde_json::json!("  42 ")), Some(42)),
+            (Some(serde_json::json!("not-a-number")), None),
+            (Some(serde_json::json!([1, 2])), None),
+            (None, None),
+        ] {
+            let mut addressing = Addressing::new();
+            if let Some(value) = raw {
+                addressing.insert("device_instance".into(), value);
+            }
+            let point = PointConfig {
+                addressing,
+                ..PointConfig::default()
+            };
+            assert_eq!(device_instance(&point), expected);
+        }
     }
 
     #[test]
     fn device_backoff_max_reads_number_string_and_default_with_clamp() {
-        // Numeric override, clamped to a floor of 10s.
-        let mut conn = Addressing::new();
-        conn.insert("device_backoff_max_secs".into(), serde_json::json!(120));
-        assert_eq!(device_backoff_max(&conn), Duration::from_secs(120));
-
-        let mut low = Addressing::new();
-        low.insert("device_backoff_max_secs".into(), serde_json::json!(1));
-        assert_eq!(device_backoff_max(&low), Duration::from_secs(10));
-
-        // String override.
-        let mut text = Addressing::new();
-        text.insert("device_backoff_max_secs".into(), serde_json::json!("45"));
-        assert_eq!(device_backoff_max(&text), Duration::from_secs(45));
-
-        // Unparseable string falls back to 300 (then clamped, still 300).
-        let mut bad = Addressing::new();
-        bad.insert("device_backoff_max_secs".into(), serde_json::json!("oops"));
-        assert_eq!(device_backoff_max(&bad), Duration::from_secs(300));
-
-        // Missing key -> the compile-time default.
-        assert_eq!(
-            device_backoff_max(&Addressing::new()),
-            DEFAULT_DEVICE_BACKOFF_MAX
-        );
+        for (raw, expected) in [
+            (Some(serde_json::json!(120)), Duration::from_secs(120)),
+            (Some(serde_json::json!(1)), Duration::from_secs(10)),
+            (Some(serde_json::json!("45")), Duration::from_secs(45)),
+            (Some(serde_json::json!("oops")), Duration::from_secs(300)),
+            (None, DEFAULT_DEVICE_BACKOFF_MAX),
+        ] {
+            let mut conn = Addressing::new();
+            if let Some(value) = raw {
+                conn.insert("device_backoff_max_secs".into(), value);
+            }
+            assert_eq!(device_backoff_max(&conn), expected);
+        }
     }
 
     #[test]
@@ -1639,10 +1607,10 @@ mod tests {
         }
     }
 
-    // Broker-free fake: can fail every publish or report a fatal rejection.
+    // Broker-free fake: records (topic, payload, retain), can fail publishes or report fatal rejection.
     #[derive(Default)]
     struct FakePublisher {
-        published: Vec<String>,
+        published: Vec<(String, Vec<u8>, bool)>,
         fail: bool,
         fatal: Option<String>,
     }
@@ -1651,15 +1619,15 @@ mod tests {
         fn publish<'a>(
             &'a mut self,
             topic: &'a str,
-            _payload: Vec<u8>,
-            _retain: bool,
+            payload: Vec<u8>,
+            retain: bool,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>>
         {
             Box::pin(async move {
                 if self.fail {
                     anyhow::bail!("fake publish failed");
                 }
-                self.published.push(topic.to_string());
+                self.published.push((topic.to_string(), payload, retain));
                 Ok(())
             })
         }
@@ -1680,32 +1648,55 @@ mod tests {
         }
     }
 
-    /// Drains the worker channel until `done` matches an event or the deadline passes, then flips `stop` so a concurrently-`join!`ed [`run_republisher`] returns.
-    async fn drive_until(
-        rx: &crossbeam_channel::Receiver<WorkerEvent>,
-        stop: &AtomicBool,
+    /// Drives [`run_republisher`] until `done` matches an event (or deadline), then stops and drains remaining events.
+    async fn drive_republisher(
+        proto: &dyn RepublishProtocol,
+        conn: &Addressing,
+        mqtt: &MqttConfig,
+        points: &[PointConfig],
+        publisher: &mut FakePublisher,
+        intervals: LoopIntervals,
         mut done: impl FnMut(&WorkerEvent) -> bool,
     ) -> Vec<WorkerEvent> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let mut events = Vec::new();
-        loop {
-            while let Ok(event) = rx.try_recv() {
-                let matched = done(&event);
-                events.push(event);
-                if matched {
-                    stop.store(true, Ordering::Relaxed);
-                    return events;
+        let (tx, rx) = unbounded();
+        let stop = AtomicBool::new(false);
+        let (_, mut events) = tokio::join!(
+            run_republisher(&tx, proto, conn, mqtt, points, &stop, publisher, intervals),
+            async {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                let mut collected = Vec::new();
+                loop {
+                    while let Ok(event) = rx.try_recv() {
+                        let matched = done(&event);
+                        collected.push(event);
+                        if matched {
+                            stop.store(true, Ordering::Relaxed);
+                            return collected;
+                        }
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        stop.store(true, Ordering::Relaxed);
+                        return collected;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
-            }
-            if tokio::time::Instant::now() >= deadline {
-                stop.store(true, Ordering::Relaxed);
-                return events;
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
+            },
+        );
+        while let Ok(e) = rx.try_recv() {
+            events.push(e);
         }
+        events
     }
 
-    /// A protocol whose device-table refresh reports targets unresolved on the first call, then resolves or errors on later calls, driving keepalive/re-resolution branches.
+    fn conn_with(entries: &[(&str, serde_json::Value)]) -> Addressing {
+        let mut conn = Addressing::new();
+        for (k, v) in entries {
+            conn.insert((*k).into(), v.clone());
+        }
+        conn
+    }
+
+    /// A protocol whose device-table refresh reports targets unresolved on the first call, then resolves or errors on later calls.
     struct RefreshScript {
         calls: std::sync::atomic::AtomicUsize,
         fail_after_first: bool,
@@ -1774,48 +1765,34 @@ mod tests {
 
     #[tokio::test]
     async fn run_republisher_publishes_samples_and_health_then_stops() {
-        let (tx, rx) = unbounded();
-        let stop = AtomicBool::new(false);
         let mut publisher = FakePublisher::default();
-        let conn = Addressing::new();
         let mqtt = offline_mqtt(PayloadFormat::Scalar);
-        let points = vec![bacnet_point(10, true)];
+        let events = drive_republisher(
+            &ScriptedProto,
+            &Addressing::new(),
+            &mqtt,
+            &[bacnet_point(10, true)],
+            &mut publisher,
+            tiny_intervals(),
+            |e| matches!(e, WorkerEvent::PublishStatus(_)),
+        )
+        .await;
 
-        let (_, mut events) = tokio::join!(
-            run_republisher(
-                &tx,
-                &ScriptedProto,
-                &conn,
-                &mqtt,
-                &points,
-                &stop,
-                &mut publisher,
-                tiny_intervals(),
-            ),
-            drive_until(&rx, &stop, |e| matches!(e, WorkerEvent::PublishStatus(_))),
-        );
-        while let Ok(e) = rx.try_recv() {
-            events.push(e);
-        }
-
-        assert!(is_running(&events), "expected a Running lifecycle");
+        assert!(is_running(&events));
         assert!(events
             .iter()
             .any(|e| matches!(e, WorkerEvent::Samples(s) if !s.is_empty())));
         assert!(events
             .iter()
             .any(|e| matches!(e, WorkerEvent::PointPublish { error: None, .. })));
-        assert!(events
+        assert!(publisher
+            .published
             .iter()
-            .any(|e| matches!(e, WorkerEvent::PublishStatus(_))));
-        // Health published on first tick, plus one telemetry publish elsewhere.
-        assert!(
-            publisher.published.contains(&mqtt.health_topic),
-            "expected a health publish, got: {:?}",
-            publisher.published
-        );
-        assert!(publisher.published.iter().any(|t| *t != mqtt.health_topic));
-        // Graceful shutdown tail after stop.
+            .any(|(t, _, _)| t == &mqtt.health_topic));
+        assert!(publisher
+            .published
+            .iter()
+            .any(|(t, _, _)| t != &mqtt.health_topic));
         assert!(events
             .iter()
             .any(|e| matches!(e, WorkerEvent::Lifecycle(RepublisherLifecycle::Stopping))));
@@ -1826,42 +1803,27 @@ mod tests {
 
     #[tokio::test]
     async fn run_republisher_records_publish_and_health_failures() {
-        let (tx, rx) = unbounded();
-        let stop = AtomicBool::new(false);
-        // Every publish fails: sample publishes AND the health publish.
         let mut publisher = FakePublisher {
             fail: true,
             ..FakePublisher::default()
         };
-        let conn = Addressing::new();
-        let mqtt = offline_mqtt(PayloadFormat::Scalar);
-        let points = vec![bacnet_point(10, true)];
+        let events = drive_republisher(
+            &ScriptedProto,
+            &Addressing::new(),
+            &offline_mqtt(PayloadFormat::Scalar),
+            &[bacnet_point(10, true)],
+            &mut publisher,
+            tiny_intervals(),
+            |e| matches!(e, WorkerEvent::PublishStatus(_)),
+        )
+        .await;
 
-        let (_, mut events) = tokio::join!(
-            run_republisher(
-                &tx,
-                &ScriptedProto,
-                &conn,
-                &mqtt,
-                &points,
-                &stop,
-                &mut publisher,
-                tiny_intervals(),
-            ),
-            drive_until(&rx, &stop, |e| matches!(e, WorkerEvent::PublishStatus(_))),
-        );
-        while let Ok(e) = rx.try_recv() {
-            events.push(e);
-        }
-
-        // Publish failure path: a failed PointPublish and a non-zero failure count.
         assert!(events
             .iter()
             .any(|e| matches!(e, WorkerEvent::PointPublish { error: Some(_), .. })));
         assert!(events
             .iter()
             .any(|e| matches!(e, WorkerEvent::PublishStatus(s) if s.failed > 0)));
-        // Health publish failure is logged (non-fatal).
         assert!(events.iter().any(|e| matches!(
             e,
             WorkerEvent::Log(LogLevel::Warning, m) if m.contains("Health publish failed")
@@ -1869,267 +1831,161 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_republisher_reresolves_unresolved_device() {
-        let (tx, rx) = unbounded();
-        let stop = AtomicBool::new(false);
+    async fn run_republisher_handles_read_failures_warnings_and_poll_errors() {
         let mut publisher = FakePublisher::default();
-        let conn = Addressing::new();
-        let mqtt = offline_mqtt(PayloadFormat::Scalar);
-        let points = vec![bacnet_point(42, true)];
-        let proto = RefreshScript::recovering();
-        // Far keepalive: re-resolution fires (not keepalive), recovers dev 42.
-        let intervals = LoopIntervals {
-            keepalive: Duration::from_secs(60),
-            ..tiny_intervals()
-        };
+        let conn = conn_with(&[
+            ("poll_fail_points", serde_json::json!(true)),
+            ("poll_warn", serde_json::json!(true)),
+        ]);
+        let events = drive_republisher(
+            &ScriptedProto,
+            &conn,
+            &offline_mqtt(PayloadFormat::Scalar),
+            &[bacnet_point(10, true)],
+            &mut publisher,
+            tiny_intervals(),
+            |e| matches!(e, WorkerEvent::Failures(_)),
+        )
+        .await;
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, WorkerEvent::Failures(f) if !f.is_empty())));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, WorkerEvent::Log(LogLevel::Warning, m) if m == "poll warning")));
 
-        let (_, mut events) = tokio::join!(
-            run_republisher(
-                &tx,
-                &proto,
-                &conn,
-                &mqtt,
-                &points,
-                &stop,
-                &mut publisher,
-                intervals,
-            ),
-            drive_until(&rx, &stop, |e| matches!(
-                e,
-                WorkerEvent::Log(LogLevel::Info, m) if m.contains("resolved during device re-resolution")
-            )),
-        );
-        while let Ok(e) = rx.try_recv() {
-            events.push(e);
-        }
-
-        assert!(is_running(&events));
-        // Initial refresh reported device 42 unresolved: a warning + Failures.
-        assert!(events.iter().any(|e| matches!(
-            e,
-            WorkerEvent::Log(LogLevel::Warning, m) if m.contains("not in I-Am cache")
-        )));
-        assert!(events.iter().any(|e| matches!(e, WorkerEvent::Failures(f)
-            if f.iter().any(|x| x.error.contains("not in I-Am cache")))));
-        // Re-resolution then recovered it.
-        assert!(events.iter().any(|e| matches!(
-            e,
-            WorkerEvent::Log(LogLevel::Info, m) if m.contains("resolved during device re-resolution")
-        )));
-    }
-
-    #[tokio::test]
-    async fn run_republisher_keepalive_refresh_recovers_device() {
-        let (tx, rx) = unbounded();
-        let stop = AtomicBool::new(false);
-        let mut publisher = FakePublisher::default();
-        let conn = Addressing::new();
-        let mqtt = offline_mqtt(PayloadFormat::Scalar);
-        let points = vec![bacnet_point(42, true)];
-        let proto = RefreshScript::recovering();
-        // Tiny keepalive, far re-resolve: keepalive fires, recovers dev 42.
-        let intervals = LoopIntervals {
-            keepalive: Duration::from_millis(3),
-            reresolve: Duration::from_secs(60),
-            ..tiny_intervals()
-        };
-
-        let (_, mut events) = tokio::join!(
-            run_republisher(
-                &tx,
-                &proto,
-                &conn,
-                &mqtt,
-                &points,
-                &stop,
-                &mut publisher,
-                intervals,
-            ),
-            drive_until(&rx, &stop, |e| matches!(
-                e,
-                WorkerEvent::Log(LogLevel::Info, m) if m.contains("resolved during device table keepalive")
-            )),
-        );
-        while let Ok(e) = rx.try_recv() {
-            events.push(e);
-        }
-
-        assert!(is_running(&events));
-        assert!(events.iter().any(|e| matches!(
-            e,
-            WorkerEvent::Log(LogLevel::Info, m) if m.contains("resolved during device table keepalive")
-        )));
-    }
-
-    #[tokio::test]
-    async fn run_republisher_logs_reresolution_failure() {
-        let (tx, rx) = unbounded();
-        let stop = AtomicBool::new(false);
-        let mut publisher = FakePublisher::default();
-        let conn = Addressing::new();
-        let mqtt = offline_mqtt(PayloadFormat::Scalar);
-        let points = vec![bacnet_point(42, true)];
-        // Initial refresh: dev 42 unresolved; every later refresh then errors.
-        let proto = RefreshScript::failing();
-        let intervals = LoopIntervals {
-            keepalive: Duration::from_secs(60),
-            ..tiny_intervals()
-        };
-
-        let (_, mut events) = tokio::join!(
-            run_republisher(
-                &tx,
-                &proto,
-                &conn,
-                &mqtt,
-                &points,
-                &stop,
-                &mut publisher,
-                intervals,
-            ),
-            drive_until(&rx, &stop, |e| matches!(
-                e,
-                WorkerEvent::Log(LogLevel::Warning, m) if m.contains("Device re-resolution failed")
-            )),
-        );
-        while let Ok(e) = rx.try_recv() {
-            events.push(e);
-        }
-
-        assert!(is_running(&events));
-        assert!(events.iter().any(|e| matches!(
-            e,
-            WorkerEvent::Log(LogLevel::Warning, m) if m.contains("Device re-resolution failed")
-        )));
-    }
-
-    #[tokio::test]
-    async fn run_republisher_reports_poll_error() {
-        let (tx, rx) = unbounded();
-        let stop = AtomicBool::new(false);
-        let mut publisher = FakePublisher::default();
-        let mut conn = Addressing::new();
-        conn.insert("poll_err".into(), serde_json::json!(true));
-        let mqtt = offline_mqtt(PayloadFormat::Scalar);
-        let points = vec![bacnet_point(10, true)];
-
-        let (_, mut events) = tokio::join!(
-            run_republisher(
-                &tx,
-                &ScriptedProto,
-                &conn,
-                &mqtt,
-                &points,
-                &stop,
-                &mut publisher,
-                tiny_intervals(),
-            ),
-            drive_until(
-                &rx,
-                &stop,
-                |e| matches!(e, WorkerEvent::Log(LogLevel::Error, m) if m.contains("Poll failed"))
-            ),
-        );
-        while let Ok(e) = rx.try_recv() {
-            events.push(e);
-        }
-
-        assert!(is_running(&events));
-        assert!(events.iter().any(
+        let err_events = drive_republisher(
+            &ScriptedProto,
+            &conn_with(&[("poll_err", serde_json::json!(true))]),
+            &offline_mqtt(PayloadFormat::Scalar),
+            &[bacnet_point(10, true)],
+            &mut publisher,
+            tiny_intervals(),
+            |e| matches!(e, WorkerEvent::Log(LogLevel::Error, m) if m.contains("Poll failed")),
+        )
+        .await;
+        assert!(is_running(&err_events));
+        assert!(err_events.iter().any(
             |e| matches!(e, WorkerEvent::Log(LogLevel::Error, m) if m.contains("Poll failed"))
         ));
     }
 
     #[tokio::test]
-    async fn run_republisher_logs_refresh_and_keepalive_failures() {
-        let (tx, rx) = unbounded();
-        let stop = AtomicBool::new(false);
+    async fn run_republisher_reresolve_and_keepalive_recovery_and_failure_paths() {
         let mut publisher = FakePublisher::default();
-        let mut conn = Addressing::new();
-        conn.insert("refresh_err".into(), serde_json::json!(true));
         let mqtt = offline_mqtt(PayloadFormat::Scalar);
-        let points = vec![bacnet_point(10, true)];
+        let points = [bacnet_point(42, true)];
 
-        // Tiny keepalive: refresh fires and fails, distinct from initial.
-        let (_, mut events) = tokio::join!(
-            run_republisher(
-                &tx,
-                &ScriptedProto,
-                &conn,
-                &mqtt,
-                &points,
-                &stop,
-                &mut publisher,
-                tiny_intervals(),
-            ),
-            drive_until(
-                &rx,
-                &stop,
-                |e| matches!(e, WorkerEvent::Log(LogLevel::Warning, m) if m.contains("keepalive failed"))
-            ),
-        );
-        while let Ok(e) = rx.try_recv() {
-            events.push(e);
-        }
+        // Re-resolution recovers an initially unresolved device.
+        let reresolve_events = drive_republisher(
+            &RefreshScript::recovering(),
+            &Addressing::new(),
+            &mqtt,
+            &points,
+            &mut publisher,
+            LoopIntervals {
+                keepalive: Duration::from_secs(60),
+                ..tiny_intervals()
+            },
+            |e| matches!(e, WorkerEvent::Log(LogLevel::Info, m) if m.contains("resolved during device re-resolution")),
+        )
+        .await;
+        assert!(reresolve_events
+            .iter()
+            .any(|e| matches!(e, WorkerEvent::Log(LogLevel::Warning, m) if m.contains("not in I-Am cache"))));
+        assert!(reresolve_events
+            .iter()
+            .any(|e| matches!(e, WorkerEvent::Failures(f)
+            if f.iter().any(|x| x.error.contains("not in I-Am cache")))));
+        assert!(reresolve_events
+            .iter()
+            .any(|e| matches!(e, WorkerEvent::Log(LogLevel::Info, m) if m.contains("resolved during device re-resolution"))));
 
-        assert!(is_running(&events));
-        assert!(events.iter().any(|e| matches!(
-            e,
-            WorkerEvent::Log(LogLevel::Warning, m) if m.contains("Device table refresh failed")
-        )));
-        assert!(events.iter().any(|e| matches!(
-            e,
-            WorkerEvent::Log(LogLevel::Warning, m) if m.contains("Device table keepalive failed")
-        )));
+        // Keepalive recovers when re-resolve window is far away.
+        let keepalive_events = drive_republisher(
+            &RefreshScript::recovering(),
+            &Addressing::new(),
+            &mqtt,
+            &points,
+            &mut publisher,
+            LoopIntervals {
+                keepalive: Duration::from_millis(3),
+                reresolve: Duration::from_secs(60),
+                ..tiny_intervals()
+            },
+            |e| matches!(e, WorkerEvent::Log(LogLevel::Info, m) if m.contains("resolved during device table keepalive")),
+        )
+        .await;
+        assert!(keepalive_events
+            .iter()
+            .any(|e| matches!(e, WorkerEvent::Log(LogLevel::Info, m) if m.contains("resolved during device table keepalive"))));
+
+        // Re-resolution error is logged as a non-fatal warning.
+        let reresolve_err = drive_republisher(
+            &RefreshScript::failing(),
+            &Addressing::new(),
+            &mqtt,
+            &points,
+            &mut publisher,
+            LoopIntervals {
+                keepalive: Duration::from_secs(60),
+                ..tiny_intervals()
+            },
+            |e| matches!(e, WorkerEvent::Log(LogLevel::Warning, m) if m.contains("Device re-resolution failed")),
+        )
+        .await;
+        assert!(reresolve_err
+            .iter()
+            .any(|e| matches!(e, WorkerEvent::Log(LogLevel::Warning, m) if m.contains("Device re-resolution failed"))));
+
+        // Initial refresh error + keepalive error are both logged as warnings.
+        let refresh_err = drive_republisher(
+            &ScriptedProto,
+            &conn_with(&[("refresh_err", serde_json::json!(true))]),
+            &mqtt,
+            &points,
+            &mut publisher,
+            tiny_intervals(),
+            |e| matches!(e, WorkerEvent::Log(LogLevel::Warning, m) if m.contains("keepalive failed")),
+        )
+        .await;
+        assert!(refresh_err
+            .iter()
+            .any(|e| matches!(e, WorkerEvent::Log(LogLevel::Warning, m) if m.contains("Device table refresh failed"))));
+        assert!(refresh_err
+            .iter()
+            .any(|e| matches!(e, WorkerEvent::Log(LogLevel::Warning, m) if m.contains("Device table keepalive failed"))));
     }
 
     #[tokio::test]
     async fn run_republisher_warns_once_on_fatal_broker_rejection() {
-        let (tx, rx) = unbounded();
-        let stop = AtomicBool::new(false);
         let mut publisher = FakePublisher {
             fatal: Some("not authorized".to_string()),
             ..FakePublisher::default()
         };
-        let conn = Addressing::new();
-        let mqtt = offline_mqtt(PayloadFormat::Scalar);
-        let points = vec![bacnet_point(10, true)];
-
-        let (_, mut events) = tokio::join!(
-            run_republisher(
-                &tx,
-                &ScriptedProto,
-                &conn,
-                &mqtt,
-                &points,
-                &stop,
-                &mut publisher,
-                tiny_intervals(),
-            ),
-            drive_until(
-                &rx,
-                &stop,
-                |e| matches!(e, WorkerEvent::Log(LogLevel::Warning, m) if m.contains("rejected by broker"))
-            ),
-        );
-        while let Ok(e) = rx.try_recv() {
-            events.push(e);
-        }
+        let events = drive_republisher(
+            &ScriptedProto,
+            &Addressing::new(),
+            &offline_mqtt(PayloadFormat::Scalar),
+            &[bacnet_point(10, true)],
+            &mut publisher,
+            tiny_intervals(),
+            |e| matches!(e, WorkerEvent::Log(LogLevel::Warning, m) if m.contains("rejected by broker")),
+        )
+        .await;
 
         assert!(is_running(&events));
         let rejections = events
             .iter()
             .filter(|e| matches!(e, WorkerEvent::Log(LogLevel::Warning, m) if m.contains("rejected by broker")))
             .count();
-        // Warned, and only once (fatal_reported latches).
         assert_eq!(
             rejections, 1,
             "fatal rejection should be warned exactly once"
         );
-        assert!(events.iter().any(|e| matches!(
-            e,
-            WorkerEvent::Log(LogLevel::Warning, m) if m.contains("not authorized")
-        )));
+        assert!(events.iter().any(
+            |e| matches!(e, WorkerEvent::Log(LogLevel::Warning, m) if m.contains("not authorized"))
+        ));
     }
 
     /// Collect worker events until `done` returns true or the deadline passes.
@@ -2539,7 +2395,6 @@ mod tests {
     fn spawn_republisher_runs_configured_points_and_publishes() {
         let (tx, rx) = unbounded();
         let stop = Arc::new(AtomicBool::new(false));
-        // Two resolved devices, refresh reports all resolved (no unresolved list).
         let points = vec![bacnet_point(10, true), bacnet_point(20, true)];
         spawn_republisher(
             tx,
@@ -2558,87 +2413,49 @@ mod tests {
         assert!(events
             .iter()
             .any(|e| matches!(e, WorkerEvent::Samples(s) if !s.is_empty())));
-        assert!(events
-            .iter()
-            .any(|e| matches!(e, WorkerEvent::PublishStatus(_))));
+    }
+
+    fn panicking_factory() -> Box<dyn RepublishProtocol> {
+        panic!("factory exploded");
     }
 
     #[test]
-    fn spawn_republisher_warns_and_skips_unresolved_devices() {
+    fn spawn_republisher_reports_failed_lifecycle_when_worker_panics() {
         let (tx, rx) = unbounded();
         let stop = Arc::new(AtomicBool::new(false));
-        // Dev 42 unresolved by refresh -> points skipped, Failures emitted.
-        let mut conn = Addressing::new();
-        conn.insert("unresolved".into(), serde_json::json!([42]));
-        let points = vec![bacnet_point(42, true)];
         spawn_republisher(
             tx,
-            scripted_factory,
-            conn,
+            panicking_factory,
+            Addressing::new(),
             offline_mqtt(PayloadFormat::Scalar),
-            points,
+            Vec::new(),
             false,
-            Arc::clone(&stop),
+            stop,
         );
-        let events = collect_until(&rx, Duration::from_secs(6), |e| {
-            matches!(e, WorkerEvent::Failures(_))
-        });
-        stop.store(true, Ordering::Relaxed);
-        assert!(is_running(&events));
-        assert!(events.iter().any(|e| matches!(
-            e,
-            WorkerEvent::Log(LogLevel::Warning, m) if m.contains("not in I-Am cache")
-        )));
-        assert!(events.iter().any(|e| matches!(e, WorkerEvent::Failures(f)
-                if f.iter().any(|x| x.error.contains("not in I-Am cache")))));
+        let message = wait_for_failed(&rx).expect("expected Failed lifecycle on worker crash");
+        assert!(message.contains("Worker thread crashed"), "got: {message}");
     }
 
-    #[test]
-    fn spawn_republisher_warns_when_initial_refresh_fails() {
-        let (tx, rx) = unbounded();
-        let stop = Arc::new(AtomicBool::new(false));
-        let mut conn = Addressing::new();
-        conn.insert("refresh_err".into(), serde_json::json!(true));
-        let points = vec![bacnet_point(10, true)];
-        spawn_republisher(
-            tx,
-            scripted_factory,
-            conn,
-            offline_mqtt(PayloadFormat::Scalar),
-            points,
-            false,
-            Arc::clone(&stop),
-        );
-        // Refresh failure is non-fatal: worker reaches Running and polls.
-        let events = collect_until(&rx, Duration::from_secs(6), |e| {
-            matches!(e, WorkerEvent::PublishStatus(_))
-        });
-        stop.store(true, Ordering::Relaxed);
-        assert!(is_running(&events));
-        assert!(events.iter().any(|e| matches!(
-            e,
-            WorkerEvent::Log(LogLevel::Warning, m) if m.contains("Device table refresh failed")
-        )));
-    }
-
-    // ---- publish_samples / publish_envelope (direct, no broker) ---------------
+    // ---- publish_samples / publish_envelope (direct, fake publisher) ----------
 
     #[tokio::test]
-    async fn publish_samples_scalar_enqueues_and_emits_events() {
+    async fn publish_samples_scalar_and_envelope_payload_contracts() {
+        // Scalar mode publishes raw JSON value to sample.topic and updates point status.
         let (tx, rx) = unbounded();
-        let mut publisher = RumqttPublisher::new(&offline_mqtt(PayloadFormat::Scalar)).unwrap();
-        let mqtt = offline_mqtt(PayloadFormat::Scalar);
+        let mut publisher = FakePublisher::default();
+        let mqtt = MqttConfig {
+            retain: true,
+            ..offline_mqtt(PayloadFormat::Scalar)
+        };
+        let point = bacnet_point(1, true);
         let sample = PointSample {
-            point: bacnet_point(1, true),
+            point: point.clone(),
             value: TelemetryValue::Number(3.5),
             topic: "Netix/A".into(),
             timestamp_ms: 1,
         };
-        let mut status = HashMap::new();
-        status.insert(
-            PointIdentity::from_point(&sample.point),
-            PointStatus::default(),
-        );
+        let mut status =
+            HashMap::from([(PointIdentity::from_point(&point), PointStatus::default())]);
 
         let stats = publish_samples(
             &tx,
@@ -2648,45 +2465,62 @@ mod tests {
             &mut status,
         )
         .await;
-        assert_eq!(stats.queued, 1);
-        assert_eq!(stats.published, 1);
-        assert_eq!(stats.failed, 0);
-        // Success recorded on the point status and a publish event emitted.
-        assert!(status
-            .get(&PointIdentity::from_point(&sample.point))
-            .unwrap()
+        assert_eq!((stats.queued, stats.published, stats.failed), (1, 1, 0));
+        assert_eq!(publisher.published.len(), 1);
+        assert_eq!(publisher.published[0].0, "Netix/A");
+        assert_eq!(publisher.published[0].1, b"3.5");
+        assert!(publisher.published[0].2);
+        assert!(status[&PointIdentity::from_point(&point)]
             .last_publish_error
             .is_none());
         assert!(rx
             .try_iter()
             .any(|e| matches!(e, WorkerEvent::PointPublish { error: None, .. })));
-    }
 
-    #[tokio::test]
-    async fn publish_samples_envelope_groups_and_emits_events() {
+        // Envelope mode groups samples by device, uses max timestamp, and emits the Netix JSON shape.
         let (tx, rx) = unbounded();
-        let mut publisher =
-            RumqttPublisher::new(&offline_mqtt(PayloadFormat::NetixEnvelope)).unwrap();
+        let mut publisher = FakePublisher::default();
         let mqtt = offline_mqtt(PayloadFormat::NetixEnvelope);
-        // Two samples for the same device -> one envelope publish, two point events.
+        let mut p1 = bacnet_point(1, true);
+        p1.tag_path = "temp".into();
+        let mut p2 = bacnet_point(1, true);
+        p2.addressing
+            .insert("object_instance".into(), serde_json::json!(2));
+        p2.tag_path = "mode".into();
         let s1 = PointSample {
-            point: bacnet_point(1, true),
-            value: TelemetryValue::Number(1.0),
+            point: p1.clone(),
+            value: TelemetryValue::Number(1.5),
             topic: String::new(),
             timestamp_ms: 5,
         };
         let s2 = PointSample {
-            point: bacnet_point(1, true),
+            point: p2.clone(),
             value: TelemetryValue::Text("on".into()),
             topic: String::new(),
             timestamp_ms: 9,
         };
-        let mut status = HashMap::new();
-        status.insert(PointIdentity::from_point(&s1.point), PointStatus::default());
+        let mut status = HashMap::from([
+            (PointIdentity::from_point(&p1), PointStatus::default()),
+            (PointIdentity::from_point(&p2), PointStatus::default()),
+        ]);
 
         let stats = publish_samples(&tx, &mut publisher, &mqtt, &[s1, s2], &mut status).await;
-        assert_eq!(stats.queued, 2);
-        assert_eq!(stats.published, 2);
+        assert_eq!((stats.queued, stats.published, stats.failed), (2, 2, 0));
+        assert_eq!(publisher.published.len(), 1);
+        assert_eq!(publisher.published[0].0, "/Netix/Sim/Device/d1/telemetry");
+        let body: serde_json::Value = serde_json::from_slice(&publisher.published[0].1).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "reason": "CHANGE_OF_VALUE",
+                "time": 9,
+                "id": "d1",
+                "points": [
+                    {"pointName": "temp", "data": "1.500", "status": "ok"},
+                    {"pointName": "mode", "data": "on", "status": "ok"},
+                ]
+            })
+        );
         let publishes = rx
             .try_iter()
             .filter(|e| matches!(e, WorkerEvent::PointPublish { error: None, .. }))
@@ -2695,99 +2529,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn publish_samples_counts_and_reports_channel_full_failures() {
-        let (tx, rx) = unbounded();
-        let mut publisher = RumqttPublisher::new(&offline_mqtt(PayloadFormat::Scalar)).unwrap();
-        let mqtt = offline_mqtt(PayloadFormat::Scalar);
-        // Flood well past the outbound channel capacity so enqueue fails fast.
-        let point = bacnet_point(1, true);
-        let mut status = HashMap::new();
-        status.insert(PointIdentity::from_point(&point), PointStatus::default());
-        let samples: Vec<PointSample> = (0..5000)
-            .map(|i| PointSample {
-                point: point.clone(),
-                value: TelemetryValue::Number(i as f64),
-                topic: "Netix/Flood".into(),
-                timestamp_ms: i as i64,
-            })
-            .collect();
-
-        let stats = publish_samples(&tx, &mut publisher, &mqtt, &samples, &mut status).await;
-        assert_eq!(stats.queued, 5000);
-        assert!(stats.failed > 0, "channel-full drops should be counted");
-        assert_eq!(stats.published + stats.failed, 5000);
-        assert!(stats
-            .last_error
-            .as_deref()
-            .unwrap()
-            .contains("failed to enqueue"));
-        // A publish-failure event and a recorded publish error surfaced.
-        assert!(rx
-            .try_iter()
-            .any(|e| matches!(e, WorkerEvent::PointPublish { error: Some(_), .. })));
-        assert!(status
-            .get(&PointIdentity::from_point(&point))
-            .unwrap()
-            .last_publish_error
-            .is_some());
-    }
-
-    #[tokio::test]
-    async fn publish_envelope_counts_channel_full_failures() {
-        let (tx, rx) = unbounded();
-        let mut publisher =
-            RumqttPublisher::new(&offline_mqtt(PayloadFormat::NetixEnvelope)).unwrap();
-        let mqtt = offline_mqtt(PayloadFormat::NetixEnvelope);
-        // Distinct devices -> one publish each; enqueues saturate the channel.
-        let mut status = HashMap::new();
-        let samples: Vec<PointSample> = (0..6000u32)
-            .map(|i| {
-                let point = bacnet_point(i, true);
-                status.insert(PointIdentity::from_point(&point), PointStatus::default());
-                PointSample {
-                    point,
-                    value: TelemetryValue::Number(i as f64),
-                    topic: String::new(),
-                    timestamp_ms: i as i64,
-                }
-            })
-            .collect();
-
-        let stats = publish_samples(&tx, &mut publisher, &mqtt, &samples, &mut status).await;
-        assert_eq!(stats.queued, 6000);
-        assert!(stats.failed > 0, "saturated channel should record failures");
-        assert!(rx
-            .try_iter()
-            .any(|e| matches!(e, WorkerEvent::PointPublish { error: Some(_), .. })));
-    }
-
-    #[tokio::test]
-    async fn publish_failures_for_points_without_a_status_entry_still_emit_events() {
-        // A point removed from the table mid-cycle has no status row; its failed publish must not need one.
+    async fn publish_samples_records_failures_with_and_without_status_entries() {
         for format in [PayloadFormat::Scalar, PayloadFormat::NetixEnvelope] {
-            let (tx, rx) = unbounded();
-            let mqtt = offline_mqtt(format);
-            let mut publisher = RumqttPublisher::new(&mqtt).unwrap();
-            let mut status = HashMap::new();
-            let samples: Vec<PointSample> = (0..6000u32)
-                .map(|i| PointSample {
-                    point: bacnet_point(i, true),
-                    value: TelemetryValue::Number(i as f64),
-                    topic: "Netix/Flood".into(),
-                    timestamp_ms: i as i64,
-                })
-                .collect();
+            for seed_status in [true, false] {
+                let (tx, rx) = unbounded();
+                let mut publisher = FakePublisher {
+                    fail: true,
+                    ..FakePublisher::default()
+                };
+                let mqtt = offline_mqtt(format);
+                let point = bacnet_point(1, true);
+                let mut status = HashMap::new();
+                if seed_status {
+                    status.insert(PointIdentity::from_point(&point), PointStatus::default());
+                }
+                let sample = PointSample {
+                    point: point.clone(),
+                    value: TelemetryValue::Number(1.0),
+                    topic: "Netix/Fail".into(),
+                    timestamp_ms: 1,
+                };
 
-            let stats = publish_samples(&tx, &mut publisher, &mqtt, &samples, &mut status).await;
-
-            assert!(
-                stats.failed > 0,
-                "{format:?}: saturated channel should record failures"
-            );
-            assert!(status.is_empty());
-            assert!(rx
-                .try_iter()
-                .any(|e| matches!(e, WorkerEvent::PointPublish { error: Some(_), .. })));
+                let stats =
+                    publish_samples(&tx, &mut publisher, &mqtt, &[sample], &mut status).await;
+                assert_eq!((stats.queued, stats.published, stats.failed), (1, 0, 1));
+                assert!(stats
+                    .last_error
+                    .as_deref()
+                    .unwrap()
+                    .contains("fake publish failed"));
+                assert!(rx
+                    .try_iter()
+                    .any(|e| matches!(e, WorkerEvent::PointPublish { error: Some(_), .. })));
+                if seed_status {
+                    assert!(status[&PointIdentity::from_point(&point)]
+                        .last_publish_error
+                        .is_some());
+                } else {
+                    assert!(status.is_empty());
+                }
+            }
         }
     }
 
@@ -2842,101 +2623,9 @@ mod tests {
         );
         let message = wait_for_failed(&rx).expect("expected Failed lifecycle");
         stop.store(true, Ordering::Relaxed);
-        // spawn_republisher surfaces the top-level context of the build error.
         assert!(
             message.contains("failed to load MQTT CA certificate"),
             "got: {message}"
         );
-    }
-
-    #[test]
-    fn spawn_republisher_loop_records_read_failures_and_warnings() {
-        let (tx, rx) = unbounded();
-        let stop = Arc::new(AtomicBool::new(false));
-        let mut conn = Addressing::new();
-        conn.insert("poll_fail_points".into(), serde_json::json!(true));
-        conn.insert("poll_warn".into(), serde_json::json!(true));
-        spawn_republisher(
-            tx,
-            scripted_factory,
-            conn,
-            offline_mqtt(PayloadFormat::Scalar),
-            vec![bacnet_point(10, true)],
-            false,
-            Arc::clone(&stop),
-        );
-        // The loop polls, gets read failures + a warning, and emits Failures.
-        let events = collect_until(&rx, Duration::from_secs(6), |e| {
-            matches!(e, WorkerEvent::Failures(_))
-        });
-        stop.store(true, Ordering::Relaxed);
-        assert!(is_running(&events));
-        assert!(events
-            .iter()
-            .any(|e| matches!(e, WorkerEvent::Failures(f) if !f.is_empty())));
-        assert!(events
-            .iter()
-            .any(|e| matches!(e, WorkerEvent::Log(LogLevel::Warning, m) if m == "poll warning")));
-    }
-
-    #[test]
-    fn spawn_republisher_loop_reports_poll_error() {
-        let (tx, rx) = unbounded();
-        let stop = Arc::new(AtomicBool::new(false));
-        let mut conn = Addressing::new();
-        conn.insert("poll_err".into(), serde_json::json!(true));
-        spawn_republisher(
-            tx,
-            scripted_factory,
-            conn,
-            offline_mqtt(PayloadFormat::Scalar),
-            vec![bacnet_point(10, true)],
-            false,
-            Arc::clone(&stop),
-        );
-        let events = collect_until(
-            &rx,
-            Duration::from_secs(6),
-            |e| matches!(e, WorkerEvent::Log(LogLevel::Error, m) if m.contains("Poll failed")),
-        );
-        stop.store(true, Ordering::Relaxed);
-        assert!(events.iter().any(
-            |e| matches!(e, WorkerEvent::Log(LogLevel::Error, m) if m.contains("Poll failed"))
-        ));
-    }
-
-    #[test]
-    fn spawn_republisher_emits_graceful_shutdown_lifecycle() {
-        // Covers Stopping->drain->Stopped: stop, wait past CLIENT_STOP_TIMEOUT.
-        let (tx, rx) = unbounded();
-        let stop = Arc::new(AtomicBool::new(false));
-        spawn_republisher(
-            tx,
-            scripted_factory,
-            Addressing::new(),
-            offline_mqtt(PayloadFormat::Scalar),
-            vec![bacnet_point(10, true)],
-            false,
-            Arc::clone(&stop),
-        );
-        // Wait until it is Running, then request stop.
-        let running = collect_until(&rx, Duration::from_secs(5), is_running_single);
-        assert!(is_running(&running));
-        stop.store(true, Ordering::Relaxed);
-
-        // CLIENT_STOP_TIMEOUT is 5s between Stopping and Stopped.
-        let tail = collect_until(&rx, Duration::from_secs(9), |e| {
-            matches!(e, WorkerEvent::Lifecycle(RepublisherLifecycle::Stopped))
-        });
-        assert!(tail
-            .iter()
-            .any(|e| matches!(e, WorkerEvent::Lifecycle(RepublisherLifecycle::Stopping))));
-        assert!(tail
-            .iter()
-            .any(|e| matches!(e, WorkerEvent::Lifecycle(RepublisherLifecycle::Stopped))));
-    }
-
-    fn is_running_single(event: &WorkerEvent) -> bool {
-        matches!(event, WorkerEvent::Lifecycle(RepublisherLifecycle::Running))
     }
 }

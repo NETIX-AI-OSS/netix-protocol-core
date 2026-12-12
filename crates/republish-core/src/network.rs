@@ -69,29 +69,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn excludes_tunnel_and_link_local() {
-        assert!(!is_discovery_interface(
-            "utun10",
-            Ipv4Addr::new(10, 7, 0, 2)
-        ));
-        assert!(!is_discovery_interface(
-            "en0",
-            Ipv4Addr::new(169, 254, 1, 1)
-        ));
-        assert!(is_discovery_interface("en0", Ipv4Addr::new(172, 20, 10, 3)));
+    fn discovery_interface_filtering_excludes_virtual_and_special_addrs() {
+        for (name, addr, expected) in [
+            ("utun10", Ipv4Addr::new(10, 7, 0, 2), false),
+            ("LO0", Ipv4Addr::new(10, 0, 0, 1), false),
+            ("ppp0", Ipv4Addr::new(10, 0, 0, 1), false),
+            ("awdl0", Ipv4Addr::new(10, 0, 0, 1), false),
+            ("en0", Ipv4Addr::new(169, 254, 1, 1), false),
+            ("en0", Ipv4Addr::LOCALHOST, false),
+            ("en0", Ipv4Addr::UNSPECIFIED, false),
+            ("en0", Ipv4Addr::new(172, 20, 10, 3), true),
+        ] {
+            assert_eq!(
+                is_discovery_interface(name, addr),
+                expected,
+                "{name} ({addr})"
+            );
+        }
     }
 
     #[test]
-    fn display_formats_name_and_addr() {
-        let interface = NetworkInterface {
-            name: "en0".into(),
-            addr: Ipv4Addr::new(192, 168, 1, 5),
-        };
-        assert_eq!(interface.to_string(), "en0 (192.168.1.5)");
-    }
-
-    #[test]
-    fn interface_choices_sorts_and_dedups_addrs() {
+    fn interface_display_and_sorted_deduped_choices() {
         let interfaces = vec![
             NetworkInterface {
                 name: "en1".into(),
@@ -101,21 +99,16 @@ mod tests {
                 name: "en0".into(),
                 addr: Ipv4Addr::new(10, 0, 0, 1),
             },
-            // Same addr behind a different interface name collapses to one choice.
             NetworkInterface {
                 name: "en2".into(),
                 addr: Ipv4Addr::new(10, 0, 0, 1),
             },
         ];
-        let choices = interface_choices(&interfaces);
+        assert_eq!(interfaces[1].to_string(), "en0 (10.0.0.1)");
         assert_eq!(
-            choices,
+            interface_choices(&interfaces),
             vec![Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2)]
         );
-    }
-
-    #[test]
-    fn interface_choices_empty_input_yields_no_choices() {
         assert!(interface_choices(&[]).is_empty());
     }
 

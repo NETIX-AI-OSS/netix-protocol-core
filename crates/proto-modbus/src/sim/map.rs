@@ -197,53 +197,36 @@ mod tests {
     }
 
     #[test]
-    fn analog_encodes_as_big_endian_f32_pair() {
-        let sim = sim_with(vec![tp(
-            "temp",
-            "analog_input",
-            ProfileSpec::Constant { value: 42.5 },
-        )]);
+    fn encodes_analog_multistate_and_binary_and_rejects_out_of_range() {
+        let sim = sim_with(vec![
+            tp(
+                "temp",
+                "analog_input",
+                ProfileSpec::Constant { value: 42.5 },
+            ),
+            tp(
+                "mode",
+                "multi_state_value",
+                ProfileSpec::ConstantState { value: 7 },
+            ),
+            tp(
+                "occ",
+                "binary_value",
+                ProfileSpec::ConstantBool { value: true },
+            ),
+        ]);
         let map = build_modbus_map(&sim.devices);
-        assert_eq!(map.num_registers(), 2);
-        let regs = map.read_registers(&sim, 0, 2).unwrap();
+        assert_eq!(map.num_registers(), 3);
+        assert_eq!(map.num_bits(), 1);
+
+        let regs = map.read_registers(&sim, 0, 3).unwrap();
         let bits = ((regs[0] as u32) << 16) | regs[1] as u32;
         assert_eq!(f32::from_bits(bits), 42.5);
-    }
-
-    #[test]
-    fn multi_state_encodes_as_single_register() {
-        let sim = sim_with(vec![tp(
-            "mode",
-            "multi_state_value",
-            ProfileSpec::ConstantState { value: 7 },
-        )]);
-        let map = build_modbus_map(&sim.devices);
-        assert_eq!(map.num_registers(), 1);
-        assert_eq!(map.read_registers(&sim, 0, 1).unwrap(), vec![7]);
-    }
-
-    #[test]
-    fn binary_encodes_as_bit() {
-        let sim = sim_with(vec![tp(
-            "occ",
-            "binary_value",
-            ProfileSpec::ConstantBool { value: true },
-        )]);
-        let map = build_modbus_map(&sim.devices);
-        assert_eq!(map.num_bits(), 1);
+        assert_eq!(regs[2], 7);
         assert_eq!(map.read_bits(&sim, 0, 1).unwrap(), vec![true]);
-    }
 
-    #[test]
-    fn out_of_range_reads_return_none() {
-        let sim = sim_with(vec![tp(
-            "temp",
-            "analog_input",
-            ProfileSpec::Constant { value: 1.0 },
-        )]);
-        let map = build_modbus_map(&sim.devices);
-        assert!(map.read_registers(&sim, 0, 5).is_none());
-        assert!(map.read_bits(&sim, 0, 1).is_none()); // no bits at all
+        assert!(map.read_registers(&sim, 0, 4).is_none());
+        assert!(map.read_bits(&sim, 0, 2).is_none());
     }
 }
 

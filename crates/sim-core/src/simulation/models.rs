@@ -118,37 +118,27 @@ mod tests {
     use crate::simulation::profiles::ProfileSpec;
 
     #[test]
-    fn point_kind_from_object_type_known_values() {
-        assert_eq!(
-            point_kind_from_object_type("analog_input"),
-            Some(PointKind::Analog)
-        );
-        assert_eq!(
-            point_kind_from_object_type("analog_output"),
-            Some(PointKind::Analog)
-        );
-        assert_eq!(
-            point_kind_from_object_type("binary_value"),
-            Some(PointKind::Binary)
-        );
-        assert_eq!(
-            point_kind_from_object_type("multi_state_input"),
-            Some(PointKind::MultiState)
-        );
-    }
-
-    #[test]
-    fn point_kind_from_object_type_case_insensitive_and_trimmed() {
-        assert_eq!(
-            point_kind_from_object_type("  ANALOG_INPUT "),
-            Some(PointKind::Analog)
-        );
-    }
-
-    #[test]
-    fn point_kind_from_object_type_unknown_returns_none() {
-        assert_eq!(point_kind_from_object_type("unknown_type"), None);
-        assert_eq!(point_kind_from_object_type(""), None);
+    fn point_kind_from_object_type_maps_known_normalized_and_unknown() {
+        for (input, expected) in [
+            ("analog_input", Some(PointKind::Analog)),
+            ("analog_output", Some(PointKind::Analog)),
+            ("analog_value", Some(PointKind::Analog)),
+            ("binary_input", Some(PointKind::Binary)),
+            ("binary_output", Some(PointKind::Binary)),
+            ("binary_value", Some(PointKind::Binary)),
+            ("multi_state_input", Some(PointKind::MultiState)),
+            ("multi_state_output", Some(PointKind::MultiState)),
+            ("multi_state_value", Some(PointKind::MultiState)),
+            ("  ANALOG_INPUT ", Some(PointKind::Analog)),
+            ("unknown_type", None),
+            ("", None),
+        ] {
+            assert_eq!(
+                point_kind_from_object_type(input),
+                expected,
+                "input={input}"
+            );
+        }
     }
 
     #[test]

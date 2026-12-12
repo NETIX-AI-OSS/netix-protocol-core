@@ -591,75 +591,81 @@ mod tests {
     }
 
     #[test]
-    fn migrate_rewrites_legacy_bacnet_port() {
-        let mut config = AppConfig {
-            version: 1,
-            ..AppConfig::default()
-        };
-        config.connections.insert("bacnet".into(), {
-            let mut conn = Addressing::new();
-            conn.insert("port".into(), serde_json::json!(47808));
-            conn
-        });
-        config.migrate();
-        assert_eq!(config.version, CURRENT_CONFIG_VERSION);
-        assert_eq!(
-            config.connections["bacnet"].get("port"),
-            Some(&serde_json::json!(0))
-        );
-    }
+    fn validate_rejects_invalid_configs() {
+        type Mutator = fn(&mut AppConfig);
+        let cases: &[(&str, Mutator, &str)] = &[
+            ("empty host", |c| c.mqtt.host = "  ".into(), "host"),
+            ("zero port", |c| c.mqtt.port = 0, "port"),
+            (
+                "cert without key",
+                |c| c.mqtt.client_cert_path = Some("/tmp/cert.pem".into()),
+                "configured together",
+            ),
+            (
+                "key without cert",
+                |c| c.mqtt.client_key_path = Some("/tmp/client.key".into()),
+                "configured together",
+            ),
+            (
+                "empty topic prefix",
+                |c| c.mqtt.topic_prefix = "  ".into(),
+                "MQTT topic prefix cannot be empty",
+            ),
+            (
+                "empty device topic prefix",
+                |c| c.mqtt.device_topic_prefix = "   ".into(),
+                "MQTT device topic prefix cannot be empty",
+            ),
+            (
+                "wildcard device topic prefix",
+                |c| c.mqtt.device_topic_prefix = "Netix/+/Device".into(),
+                "device topic is invalid",
+            ),
+            (
+                "wildcard health topic",
+                |c| c.mqtt.health_topic = "Netix/Site/#".into(),
+                "health topic is invalid",
+            ),
+            (
+                "zero poll interval on enabled point",
+                |c| {
+                    c.points.push(PointConfig {
+                        enabled: true,
+                        poll_interval_secs: 0,
+                        ..PointConfig::default()
+                    });
+                },
+                "poll interval",
+            ),
+            (
+                "empty sanitized scalar topic",
+                |c| {
+                    c.mqtt.payload_format = PayloadFormat::Scalar;
+                    c.mqtt.topic_prefix = "#".into();
+                    c.points.push(PointConfig {
+                        enabled: true,
+                        poll_interval_secs: 5,
+                        device_key: "dev".into(),
+                        tag_path: "###".into(),
+                        ..PointConfig::default()
+                    });
+                },
+                "MQTT topic is invalid",
+            ),
+        ];
 
-    #[test]
-    fn validate_rejects_empty_host_and_zero_port() {
-        let mut config = AppConfig::default();
-        config.mqtt.host = "  ".into();
-        assert!(config.validate().is_err());
-
-        let mut config = AppConfig::default();
-        config.mqtt.port = 0;
-        assert!(config.validate().is_err());
-    }
-
-    #[test]
-    fn validate_rejects_cert_without_key() {
-        let mut config = AppConfig::default();
-        config.mqtt.client_cert_path = Some("/tmp/cert.pem".into());
-        assert!(config
-            .validate()
-            .unwrap_err()
-            .contains("configured together"));
-    }
-
-    #[test]
-    fn validate_rejects_key_without_cert() {
-        let mut config = AppConfig::default();
-        config.mqtt.client_key_path = Some("/tmp/client.key".into());
-        assert!(config
-            .validate()
-            .unwrap_err()
-            .contains("configured together"));
-    }
-
-    #[test]
-    fn validate_rejects_a_wildcard_in_the_device_topic_prefix() {
-        // Default payload_format is NetixEnvelope; the device prefix is used verbatim in the topic.
-        let mut config = AppConfig::default();
-        config.mqtt.device_topic_prefix = "Netix/+/Device".into();
-        assert!(config
-            .validate()
-            .unwrap_err()
-            .contains("device topic is invalid"));
-    }
-
-    #[test]
-    fn validate_rejects_zero_poll_interval_for_enabled_points() {
-        let mut config = AppConfig::default();
-        config.points.push(PointConfig {
-            enabled: true,
-            poll_interval_secs: 0,
-            ..PointConfig::default()
-        });
-        assert!(config.validate().is_err());
+        for (label, mutate, expected) in cases {
+            let mut config = AppConfig::default();
+            mutate(&mut config);
+            let err = config
+                .validate()
+                .expect_err(&format!("{label}: expected validation error"));
+            assert!(
+                err.to_ascii_lowercase()
+                    .contains(&expected.to_ascii_lowercase()),
+                "{label}: expected {expected:?} in {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -747,14 +753,12 @@ mod tests {
     }
 
     #[test]
-    fn payload_format_display_and_config_token() {
-        // Config token must match serde rename so emit and parse never drift.
+    fn enum_display_tokens_and_menu_order() {
         assert_eq!(PayloadFormat::Scalar.as_config_token(), "scalar");
         assert_eq!(
             PayloadFormat::NetixEnvelope.as_config_token(),
             "netix_envelope"
         );
-        // Human-facing labels for the settings picker.
         assert_eq!(
             PayloadFormat::Scalar.to_string(),
             "Scalar (value per topic)"
@@ -763,15 +767,10 @@ mod tests {
             PayloadFormat::NetixEnvelope.to_string(),
             "Netix envelope (per device)"
         );
-        // ALL is in menu order.
         assert_eq!(
             PayloadFormat::ALL,
             [PayloadFormat::Scalar, PayloadFormat::NetixEnvelope]
         );
-    }
-
-    #[test]
-    fn ui_theme_display_and_all() {
         assert_eq!(UiTheme::Auto.to_string(), "Auto");
         assert_eq!(UiTheme::Light.to_string(), "Light");
         assert_eq!(UiTheme::Dark.to_string(), "Dark");
@@ -779,60 +778,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_empty_topic_prefix() {
-        let mut config = AppConfig::default();
-        config.mqtt.topic_prefix = "  ".into();
-        assert_eq!(
-            config.validate().unwrap_err(),
-            "MQTT topic prefix cannot be empty"
-        );
-    }
-
-    #[test]
-    fn validate_rejects_empty_device_topic_prefix_in_envelope_mode() {
-        // Default payload_format is NetixEnvelope, so the device prefix is required.
-        let mut config = AppConfig::default();
-        config.mqtt.device_topic_prefix = "   ".into();
-        assert_eq!(
-            config.validate().unwrap_err(),
-            "MQTT device topic prefix cannot be empty"
-        );
-    }
-
-    #[test]
-    fn validate_rejects_invalid_health_topic() {
-        let mut config = AppConfig::default();
-        // Wildcard illegal in publish topic; health topic validated verbatim.
-        config.mqtt.health_topic = "Netix/Site/#".into();
-        assert!(config
-            .validate()
-            .unwrap_err()
-            .contains("health topic is invalid"));
-    }
-
-    #[test]
-    fn validate_rejects_point_whose_scalar_topic_is_empty() {
-        // Scalar: prefix "#" + tag_path "###" both sanitise to empty topic.
-        let mut config = AppConfig::default();
-        config.mqtt.payload_format = PayloadFormat::Scalar;
-        config.mqtt.topic_prefix = "#".into();
-        config.points.push(PointConfig {
-            enabled: true,
-            poll_interval_secs: 5,
-            device_key: "dev".into(),
-            tag_path: "###".into(),
-            ..PointConfig::default()
-        });
-        let err = config.validate().unwrap_err();
-        assert!(
-            err.contains("MQTT topic is invalid"),
-            "expected per-point topic error, got: {err}"
-        );
-    }
-
-    #[test]
     fn validate_accepts_scalar_mode_with_enabled_point() {
-        // Scalar mode exercises per-point topic validation (skipped envelope).
         let mut config = AppConfig::default();
         config.mqtt.payload_format = PayloadFormat::Scalar;
         config.points.push(PointConfig {
@@ -842,25 +788,21 @@ mod tests {
             tag_path: "dev/temp".into(),
             ..PointConfig::default()
         });
-        assert!(config.validate().is_ok(), "{:?}", config.validate());
-
-        // A disabled point with a zero poll interval is ignored (branch: !enabled).
+        // Disabled point with zero poll interval is ignored.
         config.points.push(PointConfig {
             enabled: false,
             poll_interval_secs: 0,
             ..PointConfig::default()
         });
-        assert!(config.validate().is_ok());
+        assert!(config.validate().is_ok(), "{:?}", config.validate());
     }
 
     #[test]
     fn resolve_password_env_no_var_or_blank_var_is_noop() {
-        // password_env unset -> nothing to resolve.
         let mut mqtt = MqttConfig::default();
         assert!(!mqtt.resolve_password_env());
         assert_eq!(mqtt.password, None);
 
-        // password_env present but blank -> treated as unset.
         let mut mqtt = MqttConfig {
             password_env: Some("   ".into()),
             ..MqttConfig::default()
@@ -868,7 +810,6 @@ mod tests {
         assert!(!mqtt.resolve_password_env());
         assert_eq!(mqtt.password, None);
 
-        // password_env names a var that is set but empty -> not resolved.
         let var = "REPUBLISH_CORE_TEST_PW_ENV_EMPTY_C3D4";
         std::env::set_var(var, "");
         let mut mqtt = MqttConfig {
@@ -882,61 +823,39 @@ mod tests {
     }
 
     #[test]
-    fn migrate_leaves_non_default_and_current_configs_untouched() {
-        // A non-default legacy bacnet port must survive migration verbatim.
-        let mut config = AppConfig {
-            version: 1,
-            ..AppConfig::default()
-        };
-        config.connections.insert("bacnet".into(), {
+    fn migrate_rewrites_only_legacy_default_bacnet_port() {
+        for (version, port, expected) in [
+            (1, Some(47808), Some(0)),
+            (1, None, Some(0)),
+            (1, Some(502), Some(502)),
+            (CURRENT_CONFIG_VERSION, Some(47808), Some(47808)),
+        ] {
+            let mut config = AppConfig {
+                version,
+                ..AppConfig::default()
+            };
             let mut conn = Addressing::new();
-            conn.insert("port".into(), serde_json::json!(502));
-            conn
-        });
-        config.migrate();
-        assert_eq!(
-            config.connections["bacnet"].get("port"),
-            Some(&serde_json::json!(502)),
-            "a non-default port is not a legacy default and must be left alone"
-        );
+            if let Some(p) = port {
+                conn.insert("port".into(), serde_json::json!(p));
+            }
+            config.connections.insert("bacnet".into(), conn);
+            config.migrate();
+            assert_eq!(config.version, CURRENT_CONFIG_VERSION);
+            assert_eq!(
+                config.connections["bacnet"].get("port"),
+                expected.map(|p| serde_json::json!(p)).as_ref(),
+                "version={version} port={port:?}"
+            );
+        }
 
-        // v1 bacnet conn with no port key defaults 47808, becomes sentinel 0.
-        let mut config = AppConfig {
+        // v1 config without a bacnet connection leaves connections empty.
+        let mut no_bacnet = AppConfig {
             version: 1,
             ..AppConfig::default()
         };
-        config
-            .connections
-            .insert("bacnet".into(), Addressing::new());
-        config.migrate();
-        assert_eq!(
-            config.connections["bacnet"].get("port"),
-            Some(&serde_json::json!(0))
-        );
-
-        // Already-current version: migrate only stamps the version, no rewrites.
-        let mut config = AppConfig::default();
-        config.connections.insert("bacnet".into(), {
-            let mut conn = Addressing::new();
-            conn.insert("port".into(), serde_json::json!(47808));
-            conn
-        });
-        config.migrate();
-        assert_eq!(config.version, CURRENT_CONFIG_VERSION);
-        assert_eq!(
-            config.connections["bacnet"].get("port"),
-            Some(&serde_json::json!(47808)),
-            "at the current version the legacy rewrite must not run"
-        );
-
-        // A v1 config with no bacnet connection at all: nothing to rewrite.
-        let mut config = AppConfig {
-            version: 1,
-            ..AppConfig::default()
-        };
-        config.migrate();
-        assert_eq!(config.version, CURRENT_CONFIG_VERSION);
-        assert!(config.connections.is_empty());
+        no_bacnet.migrate();
+        assert_eq!(no_bacnet.version, CURRENT_CONFIG_VERSION);
+        assert!(no_bacnet.connections.is_empty());
     }
 
     #[test]
@@ -1018,6 +937,12 @@ mod tests {
         let path = blocker.join("config.toml");
         let err = save_to_path(&path, &AppConfig::default()).unwrap_err();
         assert!(format!("{err:#}").contains("failed to create"));
+
+        // Targeting an existing directory makes fs::write fail with context.
+        let dir_target = temp.path().join("existing_dir");
+        fs::create_dir(&dir_target).unwrap();
+        let err = save_to_path(&dir_target, &AppConfig::default()).unwrap_err();
+        assert!(format!("{err:#}").contains("failed to write"));
     }
 
     #[test]

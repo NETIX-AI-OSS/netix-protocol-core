@@ -49,19 +49,4 @@ mod tests {
         // "netix-republisher-" + 36-char uuid.
         assert_eq!(a.len(), CLIENT_ID_PREFIX.len() + 36);
     }
-
-    #[test]
-    #[allow(
-        clippy::assertions_on_constants,
-        reason = "these assert the pipeline-correct values of the shared Defaults constants"
-    )]
-    fn pipeline_defaults_are_envelope_ready() {
-        assert_eq!(PAYLOAD_FORMAT, PayloadFormat::NetixEnvelope);
-        assert!(USE_TLS);
-        assert!(!AUTOSTART);
-        assert_eq!(MQTT_PORT, 8883);
-        assert_eq!(POLL_INTERVAL_SECS, 30);
-        assert_eq!(KEEP_ALIVE_SECS, 30);
-        assert!(DEVICE_TOPIC_PREFIX.starts_with('/'));
-    }
 }

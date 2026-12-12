@@ -11,24 +11,18 @@ use sim_core::config::{
     TemplatePointSpec, WeeklySchedule,
 };
 use sim_core::simulation::profiles::ProfileSpec;
-use sim_core::{AppMetrics, SimRegistry, SimServeContext, Simulation};
+use sim_core::{AppLog, AppMetrics, SimRegistry, SimServeContext, Simulation};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use republish_core::model::PointConfig;
-use republish_core::RepublishRegistry;
+use republish_core::{RepublishProtocol, RepublishRegistry};
 
 /// Device instance assigned by [`SimulatorConfig`] with `device_id_base: 1000`, one template block, and a single instance (`1100 + 0`).
 const DEVICE_INSTANCE: u32 = 1100;
 
-/// Both tests bind the BACnet default UDP port (47808), so this serial guard holds each to sole use of it; poisoning is ignored so one panic doesn't cascade.
-static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn serial_guard() -> std::sync::MutexGuard<'static, ()> {
-    SERIAL
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
+/// Both tests bind the BACnet default UDP port (47808), so this async mutex serializes them.
+static SERIAL: Mutex<()> = Mutex::const_new(());
 
 fn sim_config() -> SimulatorConfig {
     let mut templates = HashMap::new();
@@ -71,40 +65,53 @@ fn sim_config() -> SimulatorConfig {
     }
 }
 
-#[tokio::test]
-async fn republisher_discovers_browses_and_polls_simulator_over_bacnet() {
-    let _serial = serial_guard();
-    // Port 0 binds sim on UDP/47808 default; client uses ephemeral bind.
-    let sim_port = 0u16;
-
+async fn start_bacnet_loopback() -> (
+    CancellationToken,
+    tokio::task::JoinHandle<()>,
+    Addressing,
+    Box<dyn RepublishProtocol>,
+) {
     let sim = Arc::new(Mutex::new(Simulation::new(&sim_config()).unwrap()));
     let cancel = CancellationToken::new();
+    let app_log = Arc::new(AppLog::new());
     let mut sim_registry = SimRegistry::new();
     proto_bacnet::register_sim(&mut sim_registry);
-    let sim_factory = sim_registry.get("bacnet").unwrap();
-    let adapter = sim_factory(&Addressing::new()).unwrap();
+    let adapter = sim_registry.get("bacnet").unwrap()(&Addressing::new()).unwrap();
     let ctx = SimServeContext {
-        sim: Arc::clone(&sim),
+        sim,
         metrics: Arc::new(AppMetrics::new()),
-        log: None,
-        port: sim_port,
+        log: Some(Arc::clone(&app_log)),
+        port: 0,
         options: Addressing::new(),
         cancel: cancel.clone(),
     };
     let serve = tokio::spawn(async move {
         let _ = adapter.serve(ctx).await;
     });
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !app_log.lines().iter().any(|l| l.contains("listening")) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("BACnet simulator did not start listening");
 
     let mut conn = Addressing::new();
     conn.insert("interface".into(), serde_json::json!("127.0.0.1"));
     conn.insert("port".into(), serde_json::json!(0));
     conn.insert("broadcast_address".into(), serde_json::json!("127.0.0.1"));
-    conn.insert("discovery_window_ms".into(), serde_json::json!(300));
+    conn.insert("discovery_window_ms".into(), serde_json::json!(200));
 
     let mut rep_registry = RepublishRegistry::new();
     proto_bacnet::register_republish(&mut rep_registry);
     let proto = rep_registry.build("bacnet").unwrap();
+    (cancel, serve, conn, proto)
+}
+
+#[tokio::test]
+async fn republisher_discovers_browses_and_polls_simulator_over_bacnet() {
+    let _serial = SERIAL.lock().await;
+    let (cancel, serve, conn, proto) = start_bacnet_loopback().await;
 
     let discover = proto.discover(&conn).await.unwrap();
     assert_eq!(
@@ -115,7 +122,6 @@ async fn republisher_discovers_browses_and_polls_simulator_over_bacnet() {
     );
     assert_eq!(discover.devices.len(), 1, "expected one simulated device");
     let device = discover.devices.into_iter().next().unwrap();
-    // Key derives from OBJECT_NAME "DEV", not instance; instance kept too.
     assert_eq!(device.key, "DEV");
     assert_eq!(device.instance, Some(DEVICE_INSTANCE));
 
@@ -124,10 +130,6 @@ async fn republisher_discovers_browses_and_polls_simulator_over_bacnet() {
         browsed.warnings.is_empty(),
         "unexpected browse warnings: {:?}",
         browsed.warnings
-    );
-    assert!(
-        !browsed.points.is_empty(),
-        "browse should find BACnet objects"
     );
     let point = browsed
         .points
@@ -173,37 +175,8 @@ async fn republisher_discovers_browses_and_polls_simulator_over_bacnet() {
 /// `discover_on_start`'s runtime half: [`republish_core::worker::discover_points`] builds an in-memory, identity-faithful point set with no hand-authored config, and polls to live values.
 #[tokio::test]
 async fn discover_on_start_builds_identity_faithful_points_and_polls() {
-    let _serial = serial_guard();
-    let sim_port = 0u16;
-
-    let sim = Arc::new(Mutex::new(Simulation::new(&sim_config()).unwrap()));
-    let cancel = CancellationToken::new();
-    let mut sim_registry = SimRegistry::new();
-    proto_bacnet::register_sim(&mut sim_registry);
-    let sim_factory = sim_registry.get("bacnet").unwrap();
-    let adapter = sim_factory(&Addressing::new()).unwrap();
-    let ctx = SimServeContext {
-        sim: Arc::clone(&sim),
-        metrics: Arc::new(AppMetrics::new()),
-        log: None,
-        port: sim_port,
-        options: Addressing::new(),
-        cancel: cancel.clone(),
-    };
-    let serve = tokio::spawn(async move {
-        let _ = adapter.serve(ctx).await;
-    });
-    tokio::time::sleep(Duration::from_millis(400)).await;
-
-    let mut conn = Addressing::new();
-    conn.insert("interface".into(), serde_json::json!("127.0.0.1"));
-    conn.insert("port".into(), serde_json::json!(0));
-    conn.insert("broadcast_address".into(), serde_json::json!("127.0.0.1"));
-    conn.insert("discovery_window_ms".into(), serde_json::json!(300));
-
-    let mut rep_registry = RepublishRegistry::new();
-    proto_bacnet::register_republish(&mut rep_registry);
-    let proto = rep_registry.build("bacnet").unwrap();
+    let _serial = SERIAL.lock().await;
+    let (cancel, serve, conn, proto) = start_bacnet_loopback().await;
 
     let (points, warnings) = republish_core::worker::discover_points(proto.as_ref(), &conn)
         .await
@@ -212,36 +185,19 @@ async fn discover_on_start_builds_identity_faithful_points_and_polls() {
         warnings.is_empty(),
         "unexpected discover_points warnings: {warnings:?}"
     );
-    assert!(
-        !points.is_empty(),
-        "discover_on_start should build points from the sim"
-    );
-    // Device key is OBJECT_NAME "DEV"; no device_<instance> tag path.
-    assert!(
-        points.iter().all(|p| p.device_key == "DEV"),
-        "device keys should come from OBJECT_NAME: {points:?}"
-    );
-    assert!(
-        points
-            .iter()
-            .all(|p| !p.tag_path.trim().is_empty() && !p.tag_path.contains("device_")),
-        "tag paths should be identity-faithful roles: {points:?}"
-    );
-    assert!(
-        points.iter().all(|p| p.enabled && p.poll_interval_secs > 0),
-        "built points must be enabled and pollable: {points:?}"
-    );
+    assert!(!points.is_empty());
+    assert!(points.iter().all(|p| p.device_key == "DEV"));
+    assert!(points
+        .iter()
+        .all(|p| !p.tag_path.trim().is_empty() && !p.tag_path.contains("device_")));
+    assert!(points.iter().all(|p| p.enabled && p.poll_interval_secs > 0));
 
     let temp = points
         .iter()
         .find(|p| p.addressing.get("object_type").and_then(|v| v.as_str()) == Some("analog_input"))
         .unwrap_or_else(|| panic!("expected an analog_input point, got {points:?}"));
-    assert_eq!(
-        temp.tag_path, "temp",
-        "tag path should be the point label/role"
-    );
+    assert_eq!(temp.tag_path, "temp");
 
-    // Built points resolve/poll to the simulated value for publish.
     let refresh = proto
         .refresh_devices(&conn, std::slice::from_ref(&DEVICE_INSTANCE))
         .await
