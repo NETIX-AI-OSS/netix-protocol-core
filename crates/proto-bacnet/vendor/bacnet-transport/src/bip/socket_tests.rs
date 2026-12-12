@@ -144,6 +144,38 @@ async fn a_bound_interface_uses_its_address_even_on_an_ephemeral_port() {
     transport.stop().await.unwrap();
 }
 
+#[tokio::test]
+async fn a_loopback_peer_receives_global_discovery_and_can_reply() {
+    let interface = Ipv4Addr::LOCALHOST;
+    let mut peer = BipTransport::new_bound(interface, 0, interface);
+    let mut peer_rx = peer.start().await.unwrap();
+    let mut client = BipTransport::new_bound(interface, 0, interface);
+    client.broadcast_port = peer.port;
+    let mut client_rx = client.start().await.unwrap();
+
+    // A global Who-Is NPDU must keep its DNET and hop count for routers.
+    let who_is = [1, 0x20, 0xff, 0xff, 0, 255, 0x10, 8];
+    client.send_broadcast(&who_is).await.unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(2), peer_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&received.npdu[..], &who_is);
+    assert_eq!(received.source_mac.as_slice(), client.local_mac());
+
+    peer.send_unicast(&who_is, received.source_mac.as_slice())
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(2), client_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.source_mac.as_slice(), peer.local_mac());
+    assert_eq!(&reply.npdu[..], &who_is);
+    client.stop().await.unwrap();
+    peer.stop().await.unwrap();
+}
+
 #[test]
 fn sharing_the_port_by_address_binds_the_interface_address() {
     on_a_requested_port(Ipv4Addr::LOCALHOST, true, |port, bound| {

@@ -121,6 +121,7 @@ pub struct BipTransport {
     share_port_by_address: bool,
     bind_interface: bool,
     broadcast_address: Ipv4Addr,
+    loopback_peer: Option<Ipv4Addr>,
     broadcast_port: u16,
     local_mac: [u8; 6],
     socket: Option<Arc<BipSocket>>,
@@ -210,6 +211,7 @@ impl BipTransport {
             share_port_by_address: false,
             bind_interface: false,
             broadcast_address,
+            loopback_peer: None,
             broadcast_port: if port == 0 { DEFAULT_BACNET_PORT } else { port },
             local_mac: [0; 6],
             socket: None,
@@ -245,9 +247,15 @@ impl BipTransport {
     /// Bind a conventional B/IP socket to the specified interface so outgoing
     /// datagrams use that source address, including on an ephemeral port.
     /// An unspecified interface or B/IP multicast still uses a wildcard socket.
+    /// In normal mode, a loopback broadcast address names one peer. Send to
+    /// it with a unicast BVLL envelope while preserving the NPDU's routing.
     pub fn new_bound(interface: Ipv4Addr, port: u16, broadcast_address: Ipv4Addr) -> Self {
         let mut transport = Self::new(interface, port, broadcast_address);
         transport.bind_interface = !interface.is_unspecified();
+        if broadcast_address.is_loopback() {
+            transport.loopback_peer = Some(broadcast_address);
+            transport.broadcast_address = Ipv4Addr::BROADCAST;
+        }
         transport
     }
 
@@ -834,6 +842,13 @@ impl TransportPort for BipTransport {
     /// BBMD mode an `Err` here can follow a forward that was already queued.
     async fn send_broadcast(&self, npdu: &[u8]) -> Result<(), Error> {
         let node = self.require_node()?;
+        if let Some(peer) = self.loopback_peer
+            && matches!(node.link().mode, Mode::Normal)
+            && self.multicast.config().is_none()
+        {
+            let mac = encode_bip_mac(peer.octets(), self.broadcast_port);
+            return node.send_unicast(npdu, &mac).await;
+        }
         node.send_broadcast(npdu, self.own_broadcast.as_ref()).await
     }
 
