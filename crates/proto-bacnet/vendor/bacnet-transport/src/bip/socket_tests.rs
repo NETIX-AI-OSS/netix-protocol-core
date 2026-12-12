@@ -66,7 +66,7 @@ fn only_an_explicitly_requested_port_opts_into_address_reuse() {
     // Linux can hand two SO_REUSEADDR sockets the same ephemeral port, and
     // unicast to it then reaches only one of them (#892).
     let reuses = |role| udp_socket(role).unwrap().reuse_address().unwrap();
-    assert!(!reuses(SocketRole::PrivateWildcard));
+    assert!(!reuses(SocketRole::Private));
     assert!(reuses(SocketRole::SharedWildcard));
     // In per-address mode (#1538) only macOS and the BSDs share the address,
     // to bind beside their wildcard listener; Linux needs no listener there,
@@ -94,6 +94,7 @@ fn plan(interface: Ipv4Addr, port: u16, by_address: bool) -> BindPlan {
         port,
         share_port: port != 0,
         by_address,
+        bind_interface: false,
         broadcast: Ipv4Addr::new(127, 255, 255, 255),
         local: None,
         multicast: None,
@@ -129,6 +130,18 @@ fn an_explicit_interface_keeps_one_wildcard_socket_by_default() {
         assert!(bound.primary.reuse_address().unwrap());
         assert!(bound.listeners.is_empty());
     });
+}
+
+#[tokio::test]
+async fn a_bound_interface_uses_its_address_even_on_an_ephemeral_port() {
+    let interface = Ipv4Addr::LOCALHOST;
+    let mut transport = BipTransport::new_bound(interface, 0, Ipv4Addr::BROADCAST);
+    let _rx = transport.start().await.unwrap();
+    let address = transport.socket.as_ref().unwrap().local_addr().unwrap();
+    assert_eq!(address.ip(), interface);
+    assert_ne!(address.port(), 0);
+    assert!(!reuses_address(&transport));
+    transport.stop().await.unwrap();
 }
 
 #[test]

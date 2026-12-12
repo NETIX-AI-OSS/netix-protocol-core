@@ -119,6 +119,7 @@ pub struct BipTransport {
     share_port: bool,
     /// See [`Self::set_share_port_by_address`].
     share_port_by_address: bool,
+    bind_interface: bool,
     broadcast_address: Ipv4Addr,
     broadcast_port: u16,
     local_mac: [u8; 6],
@@ -207,6 +208,7 @@ impl BipTransport {
             port,
             share_port: port != 0,
             share_port_by_address: false,
+            bind_interface: false,
             broadcast_address,
             broadcast_port: if port == 0 { DEFAULT_BACNET_PORT } else { port },
             local_mac: [0; 6],
@@ -238,6 +240,15 @@ impl BipTransport {
             #[cfg(test)]
             between_stops: None,
         }
+    }
+
+    /// Bind a conventional B/IP socket to the specified interface so outgoing
+    /// datagrams use that source address, including on an ephemeral port.
+    /// An unspecified interface or B/IP multicast still uses a wildcard socket.
+    pub fn new_bound(interface: Ipv4Addr, port: u16, broadcast_address: Ipv4Addr) -> Self {
+        let mut transport = Self::new(interface, port, broadcast_address);
+        transport.bind_interface = !interface.is_unspecified();
+        transport
     }
 
     /// Bind the interface address itself, so transports on other addresses

@@ -228,7 +228,7 @@ async fn build_client(cfg: &ConnCfg, interface: Ipv4Addr) -> Result<BacnetIpClie
     } else {
         cfg.broadcast
     };
-    let mut transport = BipTransport::new(interface, cfg.port, broadcast);
+    let mut transport = BipTransport::new_bound(interface, cfg.port, broadcast);
     if let Some(bbmd) = &cfg.bbmd {
         transport.register_as_foreign_device(ForeignDeviceConfig {
             bbmd_ip: bbmd.address,

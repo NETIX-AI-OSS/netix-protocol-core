@@ -1,12 +1,14 @@
 //! The sockets a B/IP transport binds at start (#892, #950, #1538), and one
 //! destruction order for a socket and the registered-object lease.
 //!
-//! A transport binds one of two ways:
+//! A transport binds in one of these ways:
 //!
 //! - **Wildcard** (the default): one socket on `0.0.0.0:port`. It receives
 //!   unicast and broadcasts alike, in the order they arrive, and the receive
 //!   loop takes unicast only to the interface address. A port the OS picks is
 //!   never shared (#892); an explicitly requested one sets `SO_REUSEADDR`.
+//! - **Direct**, selected by [`BipTransport::new_bound`](super::BipTransport::new_bound):
+//!   one socket on the configured address, even on an ephemeral port.
 //! - **Per address**, opted into with
 //!   [`set_share_port_by_address`](super::BipTransport::set_share_port_by_address)
 //!   and needing an explicit interface and a nonzero port: the socket binds
@@ -68,12 +70,12 @@ use crate::tap::{FrameTap, TapDirection, TapPeer};
 /// What a socket is for, which decides how it shares its port.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SocketRole {
-    /// `0.0.0.0` on a port the OS picks. Linux gives an ephemeral port to an
+    /// A private port the OS picks. Linux gives an ephemeral port to an
     /// `SO_REUSEADDR` socket even while another `SO_REUSEADDR` socket owns it,
     /// and unicast to that port then reaches only one of them (#892), so it
     /// never sets the option, and claims the port where the OS has a way to
     /// (`port_ownership`, #950).
-    PrivateWildcard,
+    Private,
     /// `0.0.0.0` on an explicitly requested port: `SO_REUSEADDR`, as before.
     SharedWildcard,
     /// `interface:port` in per-address mode (#1538): shares nothing on Linux,
@@ -98,7 +100,7 @@ pub(super) fn udp_socket(role: SocketRole) -> io::Result<socket2::Socket> {
         Some(socket2::Protocol::UDP),
     )?;
     match role {
-        SocketRole::PrivateWildcard => crate::port_ownership::claim_exclusive(&socket)?,
+        SocketRole::Private => crate::port_ownership::claim_exclusive(&socket)?,
         SocketRole::SharedWildcard => socket.set_reuse_address(true)?,
         #[cfg(windows)]
         SocketRole::Address => crate::port_ownership::claim_exclusive(&socket)?,
@@ -132,6 +134,8 @@ pub(super) struct BindPlan {
     pub(super) share_port: bool,
     /// Whether per-address mode was asked for.
     pub(super) by_address: bool,
+    /// Whether conventional B/IP should use a single socket at the interface address.
+    pub(super) bind_interface: bool,
     /// The configured broadcast address.
     pub(super) broadcast: Ipv4Addr,
     /// What the host reports about the interface, looked up for
@@ -244,6 +248,7 @@ impl super::BipTransport {
             port: self.port,
             share_port: self.share_port,
             by_address: self.share_port_by_address,
+            bind_interface: self.bind_interface,
             broadcast: self.broadcast_address,
             local: None,
             multicast: self.multicast.config(),
@@ -320,10 +325,22 @@ pub(super) fn bind(plan: BindPlan) -> io::Result<BoundSockets> {
         Ok(socket)
     };
     if !plan.by_address {
+        if plan.bind_interface && plan.multicast.is_none() {
+            let role = if plan.share_port {
+                SocketRole::Address
+            } else {
+                SocketRole::Private
+            };
+            let primary = bound(role, plan.interface)?;
+            return Ok(BoundSockets {
+                primary,
+                listeners: Vec::new(),
+            });
+        }
         let role = if plan.share_port {
             SocketRole::SharedWildcard
         } else {
-            SocketRole::PrivateWildcard
+            SocketRole::Private
         };
         let primary = bound(role, Ipv4Addr::UNSPECIFIED)?;
         let mut listeners = Vec::new();

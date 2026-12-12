@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/proto-api", "crates/sim-core", "crates/proto-bacnet", "crates/proto-modbus", "crates/proto-opcua", "crates/republish-core"]
 exclude = ["crates/proto-bacnet/fuzz"]
 
-# Patched bacnet-transport for ephemeral-port broadcast; re-applied downstream.
+# Patched bacnet-transport for explicit interface binding and ephemeral-port broadcast.
 [patch.crates-io]
 bacnet-transport = { path = "crates/proto-bacnet/vendor/bacnet-transport" }
 
