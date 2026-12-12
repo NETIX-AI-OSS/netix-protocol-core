@@ -13,6 +13,10 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 proto-bacnet = { path = "..", features = ["republish"] }
 
+# Cargo only applies patches from the root of this standalone workspace.
+[patch.crates-io]
+bacnet-transport = { path = "../vendor/bacnet-transport" }
+
 [[bin]]
 name = "decode_scalar_value"
 path = "fuzz_targets/decode_scalar_value.rs"

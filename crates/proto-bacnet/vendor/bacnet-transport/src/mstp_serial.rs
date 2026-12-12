@@ -15,6 +15,13 @@
 //!   DE/RE control via the Linux GPIO character device (`/dev/gpiochipN`).
 //!   Use this for RS-485 hats (like the Seeed Studio RS-485 Shield) where
 //!   DE/RE is wired to a GPIO pin rather than the UART's RTS.
+//!
+//! [`ReceiveOnlyPort`] opens a port for the receive-only MS/TP monitor
+//! ([`crate::mstp::monitor`]): it can't transmit, and it uses none of the
+//! direction controls above. [`available_ports`] lists the ports to choose
+//! from.
+
+use std::sync::Arc;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
@@ -22,7 +29,12 @@ use tokio_serial::SerialStream;
 
 use bacnet_types::error::Error;
 
-use crate::mstp::SerialPort;
+use crate::mstp::{Echo, SerialPort};
+
+#[cfg(any(target_os = "linux", test))]
+mod kernel_rs485;
+mod receive_only;
+pub use receive_only::ReceiveOnlyPort;
 
 /// Configuration for a serial port connection.
 pub struct SerialConfig {
@@ -41,14 +53,115 @@ impl Default for SerialConfig {
     }
 }
 
+/// The names of the serial ports the operating system reports, for
+/// [`SerialConfig::port_name`]: [`available_port_infos`]' names.
+///
+/// # Errors
+///
+/// As [`available_port_infos`].
+pub fn available_ports() -> Result<Vec<String>, Error> {
+    Ok(available_port_infos()?
+        .into_iter()
+        .map(|port| port.name)
+        .collect())
+}
+
+/// What kind of device the operating system says a serial port is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PortKind {
+    /// A USB device, such as a USB RS-485 adapter.
+    Usb,
+    /// A PCI device.
+    Pci,
+    /// A Bluetooth serial service.
+    Bluetooth,
+    /// Anything else, or not known: a built-in UART, a pseudo-terminal, a
+    /// platform's debug console.
+    Unknown,
+}
+
+/// A serial port the operating system reports: its name, for
+/// [`SerialConfig::port_name`], and what kind of device it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PortInfo {
+    /// The port's name: `/dev/ttyUSB0`, `/dev/cu.usbserial-1420`, `COM3`.
+    pub name: String,
+    /// What kind of device it is.
+    pub kind: PortKind,
+}
+
+/// The serial ports the operating system reports, with their kinds.
+///
+/// macOS lists them through IOKit, both the call-out (`/dev/cu.*`) and the
+/// dial-in (`/dev/tty.*`) device of each; Windows through SetupAPI and the
+/// registry; and Linux from sysfs (`/sys/class/tty`), so a port that another
+/// program has open is listed too. An empty list means the system reports
+/// no serial port.
+///
+/// # Errors
+///
+/// [`Error::Transport`] if the operating system can't be asked, with the
+/// [`std::io::ErrorKind`] of the failure.
+pub fn available_port_infos() -> Result<Vec<PortInfo>, Error> {
+    // serialport panics when sysfs has no tty class (a chroot without /sys, say).
+    #[cfg(target_os = "linux")]
+    if !std::path::Path::new("/sys/class/tty").is_dir() {
+        return Err(Error::Transport(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "serial port listing failed: /sys/class/tty doesn't exist",
+        )));
+    }
+    match tokio_serial::available_ports() {
+        Ok(ports) => Ok(ports
+            .into_iter()
+            .map(|port| PortInfo {
+                kind: match port.port_type {
+                    tokio_serial::SerialPortType::UsbPort(_) => PortKind::Usb,
+                    tokio_serial::SerialPortType::PciPort => PortKind::Pci,
+                    tokio_serial::SerialPortType::BluetoothPort => PortKind::Bluetooth,
+                    tokio_serial::SerialPortType::Unknown => PortKind::Unknown,
+                },
+                name: port.port_name,
+            })
+            .collect()),
+        Err(error) => {
+            let error = std::io::Error::from(error);
+            Err(Error::Transport(std::io::Error::new(
+                error.kind(),
+                format!("serial port listing failed: {error}"),
+            )))
+        }
+    }
+}
+
 /// A real serial port implementing the MS/TP [`SerialPort`] trait.
 ///
 /// Wraps `tokio_serial::SerialStream` for async RS-485 I/O. By default,
 /// assumes the hardware handles direction switching automatically (USB
-/// RS-485 adapters). On Linux, call [`enable_kernel_rs485`](Self::enable_kernel_rs485)
+/// RS-485 adapters).
+// The method exists only on Linux, so the link does too: a link to it would
+// be broken in docs built for any other platform.
+#[cfg_attr(
+    target_os = "linux",
+    doc = " On Linux, call [`enable_kernel_rs485`](Self::enable_kernel_rs485)"
+)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    doc = " On Linux, call `enable_kernel_rs485`"
+)]
 /// to use kernel-managed RTS direction control.
+///
+/// Whether the port hears its own frames is a matter of wiring, which the
+/// port cannot detect: it reports [`Echo::None`] unless built
+/// [`with_echo`](Self::with_echo). Kernel RS-485 as configured here leaves
+/// the kernel's receive-during-transmit flag off, so drivers that honour it
+/// suppress the echo; a USB adapter whose transceiver keeps its receiver on
+/// returns every octet it sends and needs [`Echo::full`].
 pub struct TokioSerialPort {
-    inner: Mutex<SerialStream>,
+    inner: Arc<Mutex<SerialStream>>,
+    echo: Echo,
 }
 
 impl TokioSerialPort {
@@ -58,14 +171,22 @@ impl TokioSerialPort {
         let stream = SerialStream::open(&builder)
             .map_err(|e| Error::Encoding(format!("Serial open failed: {e}")))?;
         Ok(Self {
-            inner: Mutex::new(stream),
+            inner: Arc::new(Mutex::new(stream)),
+            echo: Echo::None,
         })
+    }
+
+    /// Declare what the port's receiver hears while it transmits (see
+    /// [`Echo`]); the MS/TP transport drops an echo it is told about.
+    pub fn with_echo(mut self, echo: Echo) -> Self {
+        self.echo = echo;
+        self
     }
 
     /// Enable Linux kernel RS-485 mode via `TIOCSRS485` ioctl.
     ///
     /// The kernel will automatically toggle the UART's RTS pin to control
-    /// the RS-485 transceiver direction. This is zero-overhead, no
+    /// the RS-485 transceiver direction. This is zero-overhead — no
     /// userspace GPIO toggling needed. Requires DE/RE wired to the UART's
     /// RTS pin (e.g., GPIO17 on Raspberry Pi).
     ///
@@ -76,51 +197,33 @@ impl TokioSerialPort {
     ///   before transmitting. Covers transceiver enable time.
     /// - `delay_after_send_us`: Microseconds to wait after the last byte
     ///   before deasserting RTS. Covers last-byte drain time.
+    ///
+    /// Delays must be multiples of 1000 microseconds (zero is valid), because
+    /// Linux represents them in whole milliseconds. Other values are rejected
+    /// before any ioctl; delays are never rounded.
+    ///
+    /// After setting the configuration, `TIOCGRS485` must confirm RS-485 is
+    /// enabled with the requested RTS polarity and delays. A readback failure
+    /// or driver-sanitized mismatch returns an error even though the hardware
+    /// configuration may already have changed. No rollback or retry is attempted.
     #[cfg(target_os = "linux")]
-    #[allow(unsafe_code)]
     pub fn enable_kernel_rs485(
         &self,
         invert_rts: bool,
         delay_before_send_us: u32,
         delay_after_send_us: u32,
     ) -> Result<(), Error> {
-        use std::os::unix::io::AsRawFd;
-
         let stream = self.inner.try_lock().map_err(|_| {
             Error::Encoding("Cannot enable RS-485: serial port is in use".to_string())
         })?;
 
-        // struct serial_rs485 { u32 flags, u32 delay_rts_before_send, u32 delay_rts_after_send, u32[5] padding }
-        const SER_RS485_ENABLED: u32 = 1;
-        const SER_RS485_RTS_ON_SEND: u32 = 1 << 1;
-        const SER_RS485_RTS_AFTER_SEND: u32 = 1 << 2;
-
-        let mut flags = SER_RS485_ENABLED;
-        if invert_rts {
-            flags |= SER_RS485_RTS_AFTER_SEND;
-        } else {
-            flags |= SER_RS485_RTS_ON_SEND;
-        }
-
-        let mut buf = [0u32; 8];
-        buf[0] = flags;
-        buf[1] = delay_before_send_us;
-        buf[2] = delay_after_send_us;
-
-        // TIOCSRS485 = 0x542F
-        // SAFETY: `stream` is a live `TokioSerial` instance whose fd is open for the duration
-        // of the lock guard; `buf` is a `[u32; 8]` stack array sized to match the kernel's
-        // `serial_rs485` struct (8 * u32 = 32 bytes); pointer is valid for the call.
-        let ret = unsafe { libc::ioctl(stream.as_raw_fd(), 0x542F, buf.as_mut_ptr()) };
-        if ret < 0 {
-            return Err(Error::Encoding(format!(
-                "TIOCSRS485 ioctl failed: {}",
-                std::io::Error::last_os_error()
-            )));
-        }
-
-        tracing::info!("Kernel RS-485 mode enabled (invert_rts={invert_rts})");
-        Ok(())
+        kernel_rs485::configure(
+            invert_rts,
+            delay_before_send_us,
+            delay_after_send_us,
+            // The lock guard keeps the serial stream and its fd alive.
+            |request, config| crate::sys::serial::rs485_ioctl(&stream, request, config),
+        )
     }
 }
 
@@ -133,6 +236,19 @@ impl SerialPort for TokioSerialPort {
             .map_err(|e| Error::Encoding(format!("Serial write failed: {e}")))
     }
 
+    #[cfg(unix)]
+    async fn drain(&self) -> Result<(), Error> {
+        // The synchronous Write implementation reaches tcdrain on Unix and
+        // propagates its result. Do not run this blocking wait on a Tokio worker.
+        // The owned guard keeps the stream alive and exclusive even if the
+        // awaiting future is cancelled while the blocking task is running.
+        let mut stream = self.inner.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || std::io::Write::flush(&mut *stream))
+            .await
+            .map_err(|e| Error::Encoding(format!("Serial drain task failed: {e}")))?
+            .map_err(|e| Error::Encoding(format!("Serial drain failed: {e}")))
+    }
+
     async fn read(&self, buf: &mut [u8]) -> Result<usize, Error> {
         let mut stream = self.inner.lock().await;
         stream
@@ -140,11 +256,92 @@ impl SerialPort for TokioSerialPort {
             .await
             .map_err(|e| Error::Encoding(format!("Serial read failed: {e}")))
     }
+
+    fn echo(&self) -> Echo {
+        self.echo
+    }
 }
 
 // ---------------------------------------------------------------------------
 // GPIO direction control wrapper
 // ---------------------------------------------------------------------------
+
+#[cfg(any(feature = "serial-gpio", test))]
+trait DirectionControl: Send + Sync {
+    fn set_tx_mode(&self) -> Result<(), Error>;
+    fn set_rx_mode(&self) -> Result<(), Error>;
+}
+
+/// Serializes direction changes with I/O and remembers unfinished transmission
+/// across errors or cancellation. No RX transition is safe until drain succeeds.
+#[cfg(any(feature = "serial-gpio", test))]
+struct SoftwareDirection {
+    tx_pending: Mutex<bool>,
+    post_tx_delay_us: u64,
+}
+
+#[cfg(any(feature = "serial-gpio", test))]
+impl SoftwareDirection {
+    fn new(post_tx_delay_us: u64) -> Self {
+        Self {
+            tx_pending: Mutex::new(false),
+            post_tx_delay_us,
+        }
+    }
+
+    async fn finish_transmit(
+        &self,
+        inner: &impl SerialPort,
+        direction: &impl DirectionControl,
+        tx_pending: &mut bool,
+    ) -> Result<(), Error> {
+        if *tx_pending {
+            inner.drain().await?;
+            // This is a transceiver guard interval AFTER confirmed completion,
+            // never an estimate of how long queued bytes take to reach the wire.
+            if self.post_tx_delay_us > 0 {
+                tokio::time::sleep(tokio::time::Duration::from_micros(self.post_tx_delay_us)).await;
+            }
+            direction.set_rx_mode()?;
+            *tx_pending = false;
+        }
+        Ok(())
+    }
+
+    async fn write(
+        &self,
+        inner: &impl SerialPort,
+        direction: &impl DirectionControl,
+        data: &[u8],
+    ) -> Result<(), Error> {
+        let mut tx_pending = self.tx_pending.lock().await;
+        self.finish_transmit(inner, direction, &mut tx_pending)
+            .await?;
+        if let Err(error) = direction.set_tx_mode() {
+            // No write was attempted, so restoring RX cannot truncate output.
+            direction.set_rx_mode()?;
+            return Err(error);
+        }
+        *tx_pending = true;
+        let result = inner.write(data).await;
+        // A failed write can still have queued bytes. Drain those before RX too.
+        self.finish_transmit(inner, direction, &mut tx_pending)
+            .await?;
+        result
+    }
+
+    async fn read(
+        &self,
+        inner: &impl SerialPort,
+        direction: &impl DirectionControl,
+        buf: &mut [u8],
+    ) -> Result<usize, Error> {
+        let mut tx_pending = self.tx_pending.lock().await;
+        self.finish_transmit(inner, direction, &mut tx_pending)
+            .await?;
+        inner.read(buf).await
+    }
+}
 
 /// RS-485 direction control via a GPIO pin on the Linux GPIO character device.
 ///
@@ -166,16 +363,17 @@ impl SerialPort for TokioSerialPort {
 /// ```
 ///
 /// The pin is set to receive mode (DE deasserted) on creation and after
-/// each write. This ensures the bus defaults to listening.
+/// each drained write. The inner port must implement [`SerialPort::drain`].
+/// If drain fails or a write is cancelled, DE remains asserted until a later
+/// read/write can confirm completion and restore RX. Dropping the wrapper is not
+/// an asynchronous drain; finish pending I/O before releasing the GPIO resource.
 #[cfg(feature = "serial-gpio")]
 pub struct GpioDirectionPort<S: SerialPort> {
     inner: S,
     gpio: std::sync::Mutex<gpiocdev::Request>,
     line: u32,
     active_high: bool,
-    /// Baud-rate-dependent delay after flush to ensure the last byte
-    /// has left the UART shift register before switching to RX mode.
-    post_tx_delay_us: u64,
+    direction: SoftwareDirection,
 }
 
 #[cfg(feature = "serial-gpio")]
@@ -187,20 +385,17 @@ impl<S: SerialPort> GpioDirectionPort<S> {
     /// - `gpio_chip`: Path to the GPIO chip device (e.g., "/dev/gpiochip0").
     /// - `line`: GPIO line number for DE/RE control (e.g., 18).
     /// - `active_high`: If true, GPIO HIGH enables the transmitter (most
-    ///   common, MAX485 DE pin is active-high). If false, GPIO LOW enables TX.
+    ///   common — MAX485 DE pin is active-high). If false, GPIO LOW enables TX.
     pub fn new(inner: S, gpio_chip: &str, line: u32, active_high: bool) -> Result<Self, Error> {
         Self::with_post_tx_delay(inner, gpio_chip, line, active_high, 0)
     }
 
     /// Create with an explicit post-TX delay in microseconds.
     ///
-    /// After flushing the serial port, the wrapper waits this long before
-    /// switching back to receive mode. This covers the time for the last
-    /// byte to leave the UART's shift register. At 76800 baud, one byte
-    /// takes ~130us. A delay of 200-500us is typically safe.
-    ///
-    /// If set to 0, no additional delay is added (suitable when the UART
-    /// driver's flush fully drains the hardware FIFO).
+    /// After the inner port confirms transmit completion, the wrapper waits
+    /// this additional transceiver guard interval before switching to RX.
+    /// Zero adds no guard interval. This delay is not a substitute for drain
+    /// and must fit the link's driver-release timing budget.
     pub fn with_post_tx_delay(
         inner: S,
         gpio_chip: &str,
@@ -238,10 +433,13 @@ impl<S: SerialPort> GpioDirectionPort<S> {
             gpio: std::sync::Mutex::new(request),
             line,
             active_high,
-            post_tx_delay_us,
+            direction: SoftwareDirection::new(post_tx_delay_us),
         })
     }
+}
 
+#[cfg(feature = "serial-gpio")]
+impl<S: SerialPort> DirectionControl for GpioDirectionPort<S> {
     /// Set the transceiver to transmit mode (DE asserted).
     fn set_tx_mode(&self) -> Result<(), Error> {
         use gpiocdev::line::Value;
@@ -276,24 +474,29 @@ impl<S: SerialPort> GpioDirectionPort<S> {
 #[cfg(feature = "serial-gpio")]
 impl<S: SerialPort> SerialPort for GpioDirectionPort<S> {
     async fn write(&self, data: &[u8]) -> Result<(), Error> {
-        // Switch to TX mode before writing.
-        self.set_tx_mode()?;
+        self.direction.write(&self.inner, self, data).await
+    }
 
-        let result = self.inner.write(data).await;
-
-        // Post-TX delay to let the last byte leave the shift register.
-        if self.post_tx_delay_us > 0 {
-            tokio::time::sleep(tokio::time::Duration::from_micros(self.post_tx_delay_us)).await;
-        }
-
-        // Always switch back to RX mode, even on write error.
-        self.set_rx_mode()?;
-
-        result
+    async fn drain(&self) -> Result<(), Error> {
+        let mut tx_pending = self.direction.tx_pending.lock().await;
+        self.direction
+            .finish_transmit(&self.inner, self, &mut tx_pending)
+            .await
     }
 
     async fn read(&self, buf: &mut [u8]) -> Result<usize, Error> {
-        // Already in RX mode, just delegate.
-        self.inner.read(buf).await
+        self.direction.read(&self.inner, self, buf).await
+    }
+
+    /// The inner port's: whether the receiver hears the line while DE is
+    /// asserted depends on how its enable is wired, which the inner port
+    /// declares.
+    fn echo(&self) -> Echo {
+        self.inner.echo()
     }
 }
+
+#[cfg(all(test, unix))]
+mod monitor_tests;
+#[cfg(test)]
+mod tests;

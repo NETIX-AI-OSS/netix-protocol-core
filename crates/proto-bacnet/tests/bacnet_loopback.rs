@@ -4,16 +4,17 @@ use bacnet_client::client::BACnetClient;
 use bacnet_encoding::apdu::{
     self, encode_apdu, Apdu, ComplexAck, UnconfirmedRequest as UnconfirmedRequestPdu,
 };
-use bacnet_network::layer::{NetworkLayer, ReceivedApdu};
+use bacnet_encoding::npdu::view::NetworkPriority;
+use bacnet_network::layer::{ApduReceiver, NetworkLayer};
 use bacnet_services::read_property::{ReadPropertyACK, ReadPropertyRequest};
 use bacnet_services::rpm::{
     ReadAccessResult, ReadPropertyMultipleACK, ReadPropertyMultipleRequest, ReadResultElement,
 };
 use bacnet_services::who_is::IAmRequest;
-use bacnet_transport::bip::BipTransport;
+use bacnet_transport::bip::{BipTransport, DEFAULT_BACNET_PORT};
+use bacnet_transport::port::TransportPort;
 use bacnet_types::enums::{
-    ConfirmedServiceChoice, NetworkPriority, ObjectType, PropertyIdentifier, Segmentation,
-    UnconfirmedServiceChoice,
+    ConfirmedServiceChoice, ObjectType, PropertyIdentifier, Segmentation, UnconfirmedServiceChoice,
 };
 use bacnet_types::primitives::ObjectIdentifier;
 use bytes::{Bytes, BytesMut};
@@ -27,6 +28,20 @@ use std::net::Ipv4Addr;
 use tokio::time::{sleep, timeout, Duration};
 
 const DEVICE_INSTANCE: u32 = 5678;
+
+#[tokio::test]
+async fn ephemeral_bip_keeps_the_default_broadcast_destination() {
+    let mut transport = BipTransport::new(Ipv4Addr::LOCALHOST, 0, Ipv4Addr::BROADCAST);
+    let _received = transport.start().await.unwrap();
+    assert_eq!(
+        transport.bip_broadcast_endpoint(),
+        Some(std::net::SocketAddrV4::new(
+            Ipv4Addr::BROADCAST,
+            DEFAULT_BACNET_PORT
+        ))
+    );
+    transport.stop().await.unwrap();
+}
 
 #[tokio::test]
 async fn collects_discovered_device_from_iam() {
@@ -274,7 +289,7 @@ async fn discovers_identity_faithful_key_and_tag_path() {
 /// Answers the Device object's reads during discovery: OBJECT_NAME always, VENDOR_NAME and MODEL_NAME only when `identifies`.
 fn spawn_device_identity_server(
     mut server_net: NetworkLayer<BipTransport>,
-    mut server_rx: tokio::sync::mpsc::Receiver<ReceivedApdu>,
+    mut server_rx: ApduReceiver,
     identifies: bool,
 ) -> (
     tokio::sync::oneshot::Sender<()>,
@@ -385,7 +400,7 @@ async fn start_pair(
 ) -> (
     BACnetClient<BipTransport>,
     NetworkLayer<BipTransport>,
-    tokio::sync::mpsc::Receiver<ReceivedApdu>,
+    ApduReceiver,
 ) {
     let client = BACnetClient::bip_builder()
         .interface(Ipv4Addr::LOCALHOST)
@@ -424,7 +439,7 @@ async fn send_i_am(
     encode_apdu(&mut buf, &pdu).unwrap();
 
     server_net
-        .send_apdu(&buf, destination_mac, false, NetworkPriority::NORMAL)
+        .send_apdu(&buf, destination_mac, false, NetworkPriority::Normal)
         .await
         .unwrap();
 }
@@ -506,7 +521,7 @@ async fn send_complex_ack(
     let mut buf = BytesMut::new();
     encode_apdu(&mut buf, &pdu).unwrap();
     server_net
-        .send_apdu(&buf, destination_mac, false, NetworkPriority::NORMAL)
+        .send_apdu(&buf, destination_mac, false, NetworkPriority::Normal)
         .await
         .unwrap();
 }

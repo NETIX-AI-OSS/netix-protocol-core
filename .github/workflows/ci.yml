@@ -14,11 +14,10 @@ env:
 
 permissions:
   contents: read
+# Set PROTOCOL_CI_RUNNER to a JSON string such as "ubuntu-26.04" when the self-hosted pool is unavailable.
 jobs:
   check:
-    runs-on:
-      group: e2e-worker
-      labels: [build-only]
+    runs-on: ${{ fromJSON(vars.PROTOCOL_CI_RUNNER || '{"group":"e2e-worker","labels":["build-only"]}') }}
     container: rust:bookworm
     timeout-minutes: 30
     steps:
@@ -54,9 +53,7 @@ jobs:
 
   headless:
     name: Headless republish-core (no gui feature)
-    runs-on:
-      group: e2e-worker
-      labels: [build-only]
+    runs-on: ${{ fromJSON(vars.PROTOCOL_CI_RUNNER || '{"group":"e2e-worker","labels":["build-only"]}') }}
     container: rust:bookworm
     timeout-minutes: 30
     steps:
@@ -92,9 +89,7 @@ jobs:
 
   feature-matrix:
     name: Adapter feature permutations (${{ matrix.package }})
-    runs-on:
-      group: e2e-worker
-      labels: [build-only]
+    runs-on: ${{ fromJSON(vars.PROTOCOL_CI_RUNNER || '{"group":"e2e-worker","labels":["build-only"]}') }}
     container: rust:bookworm
     timeout-minutes: 30
     strategy:
@@ -133,9 +128,7 @@ jobs:
 
   all-features:
     name: Workspace all-features
-    runs-on:
-      group: e2e-worker
-      labels: [build-only]
+    runs-on: ${{ fromJSON(vars.PROTOCOL_CI_RUNNER || '{"group":"e2e-worker","labels":["build-only"]}') }}
     container: rust:bookworm
     # Cold ARM64 builds compile the GUI and every protocol adapter from scratch.
     timeout-minutes: 90
@@ -162,9 +155,7 @@ jobs:
 
   loopback-smoke:
     name: Cross-protocol republish loopbacks
-    runs-on:
-      group: e2e-worker
-      labels: [build-only]
+    runs-on: ${{ fromJSON(vars.PROTOCOL_CI_RUNNER || '{"group":"e2e-worker","labels":["build-only"]}') }}
     container: rust:bookworm
     timeout-minutes: 30
     steps:
@@ -195,9 +186,7 @@ jobs:
 
   cargo-deny:
     name: License and advisory gate
-    runs-on:
-      group: e2e-worker
-      labels: [build-only]
+    runs-on: ${{ fromJSON(vars.PROTOCOL_CI_RUNNER || '{"group":"e2e-worker","labels":["build-only"]}') }}
     container: rust:bookworm
     timeout-minutes: 30
     steps:
@@ -219,9 +208,7 @@ jobs:
 
   fuzz-compile:
     name: Fuzz target compile check
-    runs-on:
-      group: e2e-worker
-      labels: [build-only]
+    runs-on: ${{ fromJSON(vars.PROTOCOL_CI_RUNNER || '{"group":"e2e-worker","labels":["build-only"]}') }}
     container: rust:bookworm
     timeout-minutes: 30
     steps:
@@ -237,14 +224,13 @@ jobs:
           # Only main saves: a PR restores main's cache instead of evicting it with its own.
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Compile all BACnet decoder fuzz targets
-        run: cargo build --manifest-path crates/proto-bacnet/fuzz/Cargo.toml --bins
+        run: cargo build --locked --manifest-path crates/proto-bacnet/fuzz/Cargo.toml --bins
 
   kani:
     name: Kani decoder proofs
-    runs-on:
-      group: e2e-worker
-      labels: [build-only]
-    container: rust:bookworm
+    runs-on: ${{ fromJSON(vars.PROTOCOL_CI_RUNNER || '{"group":"e2e-worker","labels":["build-only"]}') }}
+    # The ARM64 Kani release needs glibc 2.39 or newer.
+    container: rust:trixie
     timeout-minutes: 45
     steps:
       - name: Install container build tools
@@ -267,9 +253,7 @@ jobs:
 
   coverage:
     name: LLVM coverage (republish-core 100% line gate)
-    runs-on:
-      group: e2e-worker
-      labels: [build-only]
+    runs-on: ${{ fromJSON(vars.PROTOCOL_CI_RUNNER || '{"group":"e2e-worker","labels":["build-only"]}') }}
     container: rust:1.96.0-bookworm
     timeout-minutes: 45
     steps:
