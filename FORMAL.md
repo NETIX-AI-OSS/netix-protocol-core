@@ -32,9 +32,9 @@ carries a `kani::cover!`, and the run checks that it is satisfied.
 
 | Harness | Property | Input bound |
 |---|---|---|
-| `decode_bvll_never_panics` | Vendored `bacnet_transport::bvll::decode_bvll`, which runs on every received B/IP datagram, never panics. On `Ok`: declared length ≤ datagram length, and payload = `data[4 or 10 .. declared]` | any 0..=16 bytes |
+| `decode_bvll_never_panics` | The owned BVLL frame decoder never panics. On `Ok`, the declared length equals the datagram length and the raw payload equals `data[4 .. declared]` | any 0..=16 bytes |
 | `bvll_decodes_wire_layout` / `bvll_forwarded_decodes_wire_layout` | A well-formed BVLL frame decodes to exactly its function, payload, originating IP and port | any function / IP / port, 4-byte NPDU |
-| `bvll_encodes_to_wire_layout` / `bvll_forwarded_encodes_to_wire_layout` | `encode_bvll` / `encode_bvll_forwarded` emit exactly that wire layout (encode/decode round trip, proved in two halves) | any function / IP / port, 4-byte NPDU |
+| `bvll_encodes_to_wire_layout` / `bvll_forwarded_encodes_to_wire_layout` | The `Bvll` encoder emits the expected layout for NPDU-carrying messages | original unicast, original broadcast, distribute broadcast, or forwarded with any originating IP and port, all with a 4-byte NPDU |
 | `format_bip_mac_never_panics` | Formatting a device MAC never panics | every length 0..=8, any bytes |
 | `decode_scalar_value_never_panics` | `decode_scalar_value` never panics for any tag | any 0..=10 bytes (Double, the longest fixed-size value, is 10) |
 | `decode_character_string_never_panics` | The CharacterString arm never panics | any 0..=6 bytes |

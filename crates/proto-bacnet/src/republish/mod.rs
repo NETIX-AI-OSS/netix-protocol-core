@@ -12,9 +12,10 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context as _, Result};
 use bacnet_client::client::BACnetClient;
-use bacnet_services::common::PropertyReference;
-use bacnet_services::rpm::ReadAccessSpecification;
-use bacnet_transport::bip::{BipTransport, ForeignDeviceConfig};
+use bacnet_services::who_is::DeviceInstanceRange;
+use bacnet_transport::bip::{BipTransport, ForeignDeviceConfig, DEFAULT_BACNET_PORT};
+use bacnet_transport::bvll::encode_bip_mac;
+use bacnet_types::constructed::{PropertyReference, ReadAccessSpecification};
 use bacnet_types::enums::{ObjectType, PropertyIdentifier};
 use bacnet_types::primitives::ObjectIdentifier;
 use futures_util::stream::{self, StreamExt};
@@ -194,13 +195,46 @@ fn parse_conn(conn: &Addressing, interfaces: &[NetworkInterface]) -> ConnCfg {
     }
 }
 
+impl ConnCfg {
+    fn loopback_discovery(&self) -> bool {
+        self.broadcast.is_loopback() && self.bbmd.is_none()
+    }
+}
+
+// A loopback discovery address targets a local device directly. Keep it out
+// of the transport's group-address classification so later reads can unicast.
+async fn discover_who_is(
+    client: &BacnetIpClient,
+    cfg: &ConnCfg,
+    range: Option<DeviceInstanceRange>,
+) -> Result<()> {
+    if cfg.loopback_discovery() {
+        let port = if cfg.port == 0 {
+            DEFAULT_BACNET_PORT
+        } else {
+            cfg.port
+        };
+        let mac = encode_bip_mac(cfg.broadcast.octets(), port);
+        client.who_is_directed(&mac, range).await?;
+    } else {
+        client.who_is(range).await?;
+    }
+    Ok(())
+}
+
 async fn build_client(cfg: &ConnCfg, interface: Ipv4Addr) -> Result<BacnetIpClient> {
-    let mut transport = BipTransport::new(interface, cfg.port, cfg.broadcast);
+    let broadcast = if cfg.loopback_discovery() {
+        Ipv4Addr::BROADCAST
+    } else {
+        cfg.broadcast
+    };
+    let mut transport = BipTransport::new_bound(interface, cfg.port, broadcast);
     if let Some(bbmd) = &cfg.bbmd {
         transport.register_as_foreign_device(ForeignDeviceConfig {
             bbmd_ip: bbmd.address,
             bbmd_port: bbmd.port,
             ttl: bbmd.ttl_secs,
+            renewal_interval: None,
         });
     }
     BACnetClient::<BipTransport>::generic_builder()
@@ -346,7 +380,7 @@ impl RepublishProtocol for BacnetRepublishProtocol {
                 }
             };
             for _ in 0..DISCOVERY_BROADCAST_PASSES {
-                if client.who_is(None, None).await.is_err() {
+                if discover_who_is(&client, &cfg, None).await.is_err() {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(cfg.discovery_window_ms)).await;
@@ -861,8 +895,7 @@ mod browse_tests {
 #[cfg(kani)]
 mod proofs {
     use super::format_bip_mac;
-    use bacnet_transport::bvll::decode_bvll;
-    use bacnet_types::enums::BvlcFunction;
+    use bacnet_transport::bvll::{decode_bvll, BvlcFunction, Bvll, BvllFrame};
 
     // Every MAC length 0..=8 (both branches); the unrolled loop keeps each length concrete.
     #[kani::proof]
@@ -887,14 +920,9 @@ mod proofs {
         let result = decode_bvll(data);
         if let Ok(message) = &result {
             let declared = u16::from_be_bytes([data[2], data[3]]) as usize;
-            let header = if message.function == BvlcFunction::FORWARDED_NPDU {
-                10
-            } else {
-                4
-            };
-            assert!(declared <= data.len());
-            assert!(message.payload[..] == data[header..declared]);
-            kani::cover!(message.originating_ip.is_some());
+            assert!(declared == data.len());
+            assert!(message.payload[..] == data[4..declared]);
+            kani::cover!(message.function == BvlcFunction::FORWARDED_NPDU && declared >= 11);
         }
         std::mem::forget(result);
     }
@@ -919,53 +947,75 @@ mod proofs {
         (frame, header + npdu.len())
     }
 
-    fn assert_decodes(function: u8, forwarded: Option<([u8; 4], u16)>) {
+    #[kani::proof]
+    #[kani::stub(core::fmt::write, crate::kani_stubs::fmt_write)]
+    #[kani::unwind(15)]
+    fn bvll_decodes_wire_layout() {
+        let function = kani::any_where(|raw: &u8| *raw != BvlcFunction::FORWARDED_NPDU.to_raw());
         let npdu: [u8; 4] = kani::any();
-        let (frame, len) = wire_layout(function, forwarded, npdu);
+        let (frame, len) = wire_layout(function, None, npdu);
         let Ok(message) = decode_bvll(&frame[..len]) else {
             panic!("wire layout did not decode");
         };
         assert!(message.function.to_raw() == function);
         assert!(message.payload[..] == npdu);
-        assert!(message.originating_ip == forwarded.map(|(ip, _)| ip));
-        assert!(message.originating_port == forwarded.map(|(_, port)| port));
         std::mem::forget(message);
     }
 
     #[kani::proof]
     #[kani::stub(core::fmt::write, crate::kani_stubs::fmt_write)]
     #[kani::unwind(15)]
-    fn bvll_decodes_wire_layout() {
-        let function = kani::any_where(|raw: &u8| *raw != BvlcFunction::FORWARDED_NPDU.to_raw());
-        assert_decodes(function, None);
-    }
-
-    #[kani::proof]
-    #[kani::stub(core::fmt::write, crate::kani_stubs::fmt_write)]
-    #[kani::unwind(15)]
     fn bvll_forwarded_decodes_wire_layout() {
-        assert_decodes(BvlcFunction::FORWARDED_NPDU.to_raw(), Some(kani::any()));
+        let npdu: [u8; 4] = kani::any();
+        let (ip, port): ([u8; 4], u16) = kani::any();
+        let function = BvlcFunction::FORWARDED_NPDU;
+        let (frame, len) = wire_layout(function.to_raw(), Some((ip, port)), npdu);
+        let Ok(decoded) = BvllFrame::decode(&frame[..len]) else {
+            panic!("forwarded frame header did not decode");
+        };
+        assert!(decoded.function == function);
+        let Ok(Bvll::ForwardedNpdu {
+            origin,
+            npdu: payload,
+        }) = decoded.message()
+        else {
+            panic!("forwarded frame payload did not decode");
+        };
+        assert!(origin.ip().octets() == ip);
+        assert!(origin.port() == port);
+        assert!(payload == &npdu[..]);
     }
 
-    // BytesMut comes from the bytes dependency the sim feature enables.
     #[cfg(feature = "sim")]
     mod encode {
         use super::wire_layout;
-        use bacnet_transport::bvll::{encode_bvll, encode_bvll_forwarded};
-        use bacnet_types::enums::BvlcFunction;
-        use bytes::BytesMut;
+        use bacnet_transport::bvll::{BvlcFunction, Bvll};
+        use std::net::{Ipv4Addr, SocketAddrV4};
 
         #[kani::proof]
         #[kani::stub(std::fmt::format, crate::kani_stubs::format)]
         #[kani::unwind(15)]
         fn bvll_encodes_to_wire_layout() {
             let npdu: [u8; 4] = kani::any();
-            let function: u8 = kani::any();
-            let mut frame = BytesMut::new();
-            assert!(encode_bvll(&mut frame, BvlcFunction::from_raw(function), &npdu).is_ok());
-            let (expected, len) = wire_layout(function, None, npdu);
-            assert!(frame[..] == expected[..len]);
-            std::mem::forget(frame);
+            let kind = kani::any_where(|kind: &u8| *kind < 3);
+            let (message, function) = match kind {
+                0 => (
+                    Bvll::OriginalUnicastNpdu(&npdu),
+                    BvlcFunction::ORIGINAL_UNICAST_NPDU,
+                ),
+                1 => (
+                    Bvll::OriginalBroadcastNpdu(&npdu),
+                    BvlcFunction::ORIGINAL_BROADCAST_NPDU,
+                ),
+                _ => (
+                    Bvll::DistributeBroadcastToNetwork(&npdu),
+                    BvlcFunction::DISTRIBUTE_BROADCAST_TO_NETWORK,
+                ),
+            };
+            let mut frame = [0; 14];
+            let (expected, len) = wire_layout(function.to_raw(), None, npdu);
+            assert!(matches!(message.encode_into(&mut frame), Ok(written) if written == len));
+            assert!(frame[..len] == expected[..len]);
         }
 
         #[kani::proof]
@@ -974,12 +1024,16 @@ mod proofs {
         fn bvll_forwarded_encodes_to_wire_layout() {
             let npdu: [u8; 4] = kani::any();
             let (ip, port): ([u8; 4], u16) = kani::any();
-            let mut frame = BytesMut::new();
-            assert!(encode_bvll_forwarded(&mut frame, ip, port, &npdu).is_ok());
+            let mut frame = [0; 14];
+            let origin = SocketAddrV4::new(Ipv4Addr::from(ip), port);
+            let message = Bvll::ForwardedNpdu {
+                origin,
+                npdu: &npdu,
+            };
             let function = BvlcFunction::FORWARDED_NPDU.to_raw();
             let (expected, len) = wire_layout(function, Some((ip, port)), npdu);
-            assert!(frame[..] == expected[..len]);
-            std::mem::forget(frame);
+            assert!(matches!(message.encode_into(&mut frame), Ok(written) if written == len));
+            assert!(frame[..len] == expected[..len]);
         }
     }
 }

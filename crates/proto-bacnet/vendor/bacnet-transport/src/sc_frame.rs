@@ -12,33 +12,65 @@
 use bacnet_types::error::Error;
 use bytes::{BufMut, Bytes, BytesMut};
 
+mod address_resolution;
+mod advertisement;
+mod connect;
+mod control;
+mod npdu;
+mod proprietary;
+mod result;
+
+pub(crate) use address_resolution::{address_resolution_message_error, is_valid_wss_uri};
+pub(crate) use advertisement::advertisement_message_error;
+pub(crate) use proprietary::proprietary_message_error;
+
+pub(crate) use connect::connect_message_error;
+#[cfg(feature = "sc-tls")]
+pub(crate) use connect::validate_connect_request;
+pub(crate) use control::{ControlRecipient, control_envelope_error, validate_control};
+pub(crate) use npdu::missing_npdu_payload;
+
+#[cfg(test)]
+pub(crate) mod heartbeat_test_support;
+
+#[cfg(test)]
+pub(crate) mod connect_test_support;
+
+pub use result::{ScBvlcResult, decode_sc_bvlc_result};
+
+/// BACnet/SC hub WebSocket subprotocol (Annex AB.7.1).
+pub const BACNET_SC_HUB_SUBPROTOCOL: &str = "hub.bsc.bacnet.org";
+
+/// BACnet/SC direct-connection WebSocket subprotocol (Annex AB.7.1).
+pub const BACNET_SC_DIRECT_SUBPROTOCOL: &str = "dc.bsc.bacnet.org";
+
 /// BACnet/SC BVLC function codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ScFunction {
     /// BVLC-Result
     Result = 0x00,
-    /// Encapsulated-NPDU, carries BACnet NPDU data.
+    /// Encapsulated-NPDU — carries BACnet NPDU data.
     EncapsulatedNpdu = 0x01,
-    /// Address-Resolution
+    /// Address-Resolution — asks a node for its direct-connect WebSocket URIs.
     AddressResolution = 0x02,
-    /// Address-Resolution-ACK
+    /// Address-Resolution-ACK — reply listing those direct-connect URIs.
     AddressResolutionAck = 0x03,
-    /// Advertisement
+    /// Advertisement — reports hub status, direct-connect support and size limits.
     Advertisement = 0x04,
-    /// Advertisement-Solicitation
+    /// Advertisement-Solicitation — prompts a node to send an Advertisement.
     AdvertisementSolicitation = 0x05,
-    /// Connect-Request
+    /// Connect-Request — initiator's bid to open a hub or direct connection.
     ConnectRequest = 0x06,
-    /// Connect-Accept
+    /// Connect-Accept — the accepting peer's yes to a Connect-Request.
     ConnectAccept = 0x07,
-    /// Disconnect-Request
+    /// Disconnect-Request — asks the peer to close the connection cleanly.
     DisconnectRequest = 0x08,
-    /// Disconnect-ACK
+    /// Disconnect-ACK — confirms a Disconnect-Request.
     DisconnectAck = 0x09,
-    /// Heartbeat-Request
+    /// Heartbeat-Request — liveness probe for an otherwise idle connection.
     HeartbeatRequest = 0x0A,
-    /// Heartbeat-ACK
+    /// Heartbeat-ACK — answers a Heartbeat-Request to show the link is up.
     HeartbeatAck = 0x0B,
     /// Proprietary-Message
     ProprietaryMessage = 0x0C,
@@ -47,6 +79,7 @@ pub enum ScFunction {
 }
 
 impl ScFunction {
+    /// Map a wire function-code octet to an `ScFunction`; unassigned values become `Unknown`.
     pub fn from_raw(val: u8) -> Self {
         match val {
             0x00 => Self::Result,
@@ -66,6 +99,7 @@ impl ScFunction {
         }
     }
 
+    /// Wire function-code octet for this function (the original value for `Unknown`).
     pub fn to_raw(self) -> u8 {
         match self {
             Self::Result => 0x00,
@@ -100,6 +134,9 @@ pub struct ScControl {
 }
 
 impl ScControl {
+    /// Reserved bits in the control byte. Annex AB.2.2 requires them to be zero.
+    const RESERVED_MASK: u8 = 0xF0;
+
     /// Encode control flags to a byte. Bits 7-4 are reserved (zero); bits 3-0 carry the flags.
     pub fn to_byte(self) -> u8 {
         let mut b = 0u8;
@@ -116,6 +153,11 @@ impl ScControl {
             b |= 0x01; // bit 0
         }
         b
+    }
+
+    /// Return true when reserved control bits are clear.
+    pub fn has_valid_reserved_bits(b: u8) -> bool {
+        b & Self::RESERVED_MASK == 0
     }
 
     /// Decode control flags from a byte.
@@ -143,6 +185,15 @@ pub fn is_broadcast_vmac(vmac: &Vmac) -> bool {
     *vmac == BROADCAST_VMAC
 }
 
+/// Check if a VMAC has the Clause H.7.3 Random-48 shape.
+///
+/// The only fixed part of a Random-48 VMAC is the low nibble of its first
+/// octet, which is always X'2' (B'0010'). The other 44 bits are random, so
+/// that nibble is all this check can test.
+pub fn is_valid_random48_vmac(vmac: &Vmac) -> bool {
+    vmac[0] & 0x0F == 0x02
+}
+
 /// A single BACnet/SC header option.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScOption {
@@ -154,12 +205,20 @@ pub struct ScOption {
     pub data: Vec<u8>,
 }
 
+fn is_valid_sc_option_type(option_type: u8) -> bool {
+    (1..=31).contains(&option_type)
+}
+
 /// A decoded BACnet/SC BVLC message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScMessage {
+    /// BVLC function this message carries.
     pub function: ScFunction,
+    /// Message identifier, echoed by the peer in its reply.
     pub message_id: u16,
+    /// Originating VMAC, or `None` when the header omits it.
     pub originating_vmac: Option<Vmac>,
+    /// Destination VMAC, or `None` when the header omits it.
     pub destination_vmac: Option<Vmac>,
     /// Destination options (TLV-encoded).
     pub dest_options: Vec<ScOption>,
@@ -243,6 +302,9 @@ pub fn decode_sc_message(data: &[u8]) -> Result<ScMessage, Error> {
     }
 
     let function = ScFunction::from_raw(data[0]);
+    if !ScControl::has_valid_reserved_bits(data[1]) {
+        return Err(Error::decoding(1, "reserved BACnet/SC control bits set"));
+    }
     let control = ScControl::from_byte(data[1]);
     let message_id = u16::from_be_bytes([data[2], data[3]]);
 
@@ -315,6 +377,10 @@ fn decode_sc_options(data: &[u8], offset: &mut usize) -> Result<Vec<ScOption>, E
         let more_follows = marker & 0x80 != 0; // bit 7
         *offset += 1;
 
+        if !is_valid_sc_option_type(option_type) {
+            return Err(Error::decoding(*offset - 1, "invalid SC option type 0"));
+        }
+
         let option_data = if has_data {
             if *offset + 2 > data.len() {
                 return Err(Error::decoding(*offset, "SC option length truncated"));
@@ -344,6 +410,51 @@ fn decode_sc_options(data: &[u8], offset: &mut usize) -> Result<Vec<ScOption>, E
         }
     }
     Ok(options)
+}
+
+/// Reads the wire marker because [`ScOption`] does not retain chain position or
+/// an empty Header Data field after decoding.
+pub(crate) fn first_must_understand_destination_option_marker(data: &[u8]) -> Option<u8> {
+    if data.len() < SC_MIN_HEADER || !ScControl::has_valid_reserved_bits(data[1]) {
+        return None;
+    }
+
+    let control = ScControl::from_byte(data[1]);
+    if !control.has_dest_options {
+        return None;
+    }
+
+    let mut offset = SC_MIN_HEADER;
+    if control.has_originating_vmac {
+        offset = offset.checked_add(6)?;
+    }
+    if control.has_destination_vmac {
+        offset = offset.checked_add(6)?;
+    }
+
+    loop {
+        let marker = *data.get(offset)?;
+        if !is_valid_sc_option_type(marker & 0x1F) {
+            return None;
+        }
+        offset = offset.checked_add(1)?;
+
+        if marker & 0x20 != 0 {
+            let length_bytes = data.get(offset..offset.checked_add(2)?)?;
+            let length = u16::from_be_bytes([length_bytes[0], length_bytes[1]]) as usize;
+            offset = offset.checked_add(2)?.checked_add(length)?;
+            if offset > data.len() {
+                return None;
+            }
+        }
+
+        if marker & 0x40 != 0 {
+            return Some(marker);
+        }
+        if marker & 0x80 == 0 {
+            return None;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -391,6 +502,15 @@ mod tests {
     fn control_no_flags() {
         let ctrl = ScControl::default();
         assert_eq!(ctrl.to_byte(), 0x00);
+    }
+
+    #[test]
+    fn decode_rejects_reserved_control_bits() {
+        // Annex AB.2.2 reserves bits 7..4 and requires them to be zero.
+        for reserved_bit in [0x10, 0x20, 0x40, 0x80, 0xF0] {
+            let data = [0x01, reserved_bit, 0x00, 0x01];
+            assert!(decode_sc_message(&data).is_err());
+        }
     }
 
     #[test]
@@ -531,7 +651,7 @@ mod tests {
 
     #[test]
     fn wire_format_check() {
-        // No VMACs, control byte should be 0x00 (no flags set).
+        // No VMACs — control byte should be 0x00 (no flags set).
         let msg = ScMessage {
             function: ScFunction::EncapsulatedNpdu,
             message_id: 0x0042,
@@ -654,5 +774,97 @@ mod tests {
         assert!(!decoded.dest_options[0].must_understand);
         assert_eq!(decoded.dest_options[1].option_type, 2);
         assert!(decoded.dest_options[1].must_understand);
+    }
+
+    #[test]
+    fn sc_options_decode_marker_fields_and_payload_split() {
+        // AB.2.17 shows destination options first, then data options, then payload.
+        let mut data = Vec::new();
+        data.extend_from_slice(&[
+            0x01, // Encapsulated-NPDU
+            0x07, // destination VMAC, destination options, and data options present
+            0xB5, 0xEC, // message ID
+            0x92, 0x7B, 0xF7, 0x1A, 0x96, 0xA2, // destination VMAC
+            0xBF, // more + data + proprietary option 31
+            0x00, 0x07, // destination option length
+            0x02, 0x2B, 0xBA, 0xC5, 0xEC, 0xC0, 0x99,
+            0x3F, // last + data + proprietary option 31
+            0x00, 0x03, // destination option length
+            0x03, 0x09, 0x39, 0x01, // last data option, secure path, no data
+            0x01, 0x04, 0x00, // payload
+        ]);
+
+        let decoded = decode_sc_message(&data).unwrap();
+        assert_eq!(decoded.function, ScFunction::EncapsulatedNpdu);
+        assert_eq!(decoded.message_id, 0xB5EC);
+        assert!(decoded.originating_vmac.is_none());
+        assert_eq!(
+            decoded.destination_vmac,
+            Some([0x92, 0x7B, 0xF7, 0x1A, 0x96, 0xA2])
+        );
+        assert_eq!(decoded.dest_options.len(), 2);
+        assert_eq!(decoded.dest_options[0].option_type, 31);
+        assert!(!decoded.dest_options[0].must_understand);
+        assert_eq!(
+            decoded.dest_options[0].data,
+            vec![0x02, 0x2B, 0xBA, 0xC5, 0xEC, 0xC0, 0x99]
+        );
+        assert_eq!(decoded.dest_options[1].option_type, 31);
+        assert!(!decoded.dest_options[1].must_understand);
+        assert_eq!(decoded.dest_options[1].data, vec![0x03, 0x09, 0x39]);
+        assert_eq!(decoded.data_options.len(), 1);
+        assert_eq!(decoded.data_options[0].option_type, 1);
+        assert!(decoded.data_options[0].data.is_empty());
+        assert_eq!(decoded.payload, Bytes::from_static(&[0x01, 0x04, 0x00]));
+    }
+
+    #[test]
+    fn sc_options_reject_option_type_zero() {
+        // AB.2.3 defines Header Option Type values as 1..31.
+        let data = [0x01, 0x02, 0x00, 0x01, 0x00];
+        assert!(decode_sc_message(&data).is_err());
+    }
+
+    #[test]
+    fn sc_options_reject_option_count_exhaustion() {
+        let option = ScOption {
+            option_type: 1,
+            must_understand: false,
+            data: Vec::new(),
+        };
+        let msg = ScMessage {
+            function: ScFunction::EncapsulatedNpdu,
+            message_id: 1,
+            originating_vmac: None,
+            destination_vmac: None,
+            dest_options: vec![option.clone(); 64],
+            data_options: Vec::new(),
+            payload: Bytes::new(),
+        };
+        let mut buf = BytesMut::new();
+        encode_sc_message(&mut buf, &msg);
+        let decoded = decode_sc_message(&buf).unwrap();
+        assert_eq!(decoded.dest_options.len(), 64);
+
+        let mut too_many = msg;
+        too_many.dest_options.push(option);
+        let mut buf = BytesMut::new();
+        encode_sc_message(&mut buf, &too_many);
+        assert!(decode_sc_message(&buf).is_err());
+    }
+
+    #[test]
+    fn sc_options_reject_truncated_length_and_data() {
+        let length_missing = [0x01, 0x02, 0x00, 0x01, 0x21, 0x00];
+        assert!(decode_sc_message(&length_missing).is_err());
+
+        let data_missing = [0x01, 0x02, 0x00, 0x01, 0x21, 0x00, 0x02, 0xAA];
+        assert!(decode_sc_message(&data_missing).is_err());
+    }
+
+    #[test]
+    fn sc_options_reject_unterminated_chain() {
+        let data = [0x01, 0x02, 0x00, 0x01, 0x81];
+        assert!(decode_sc_message(&data).is_err());
     }
 }

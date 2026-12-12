@@ -1,126 +1,366 @@
 //! BBMD (BACnet/IP Broadcast Management Device) state and tables.
 //!
-//! Manages the Broadcast Distribution Table (BDT) and Foreign Device Table
-//! (FDT) per ASHRAE 135-2020 Annex J. Pure state/logic, no async or I/O.
+//! The Broadcast Distribution Table (BDT), the Foreign Device Table (FDT)
+//! and the forwarding rules of ASHRAE 135-2020 Annex J are
+//! `bacnet-bip-core`'s ([`bacnet_bip_core::bbmd`]). [`BbmdState`] runs them
+//! on the host: it maps `std::time::Instant` onto the core's clock, keeps
+//! the host's own policy around them (the foreign-device access list and
+//! rate limit, the Delete-FDT-Entry access list, the counters), and converts
+//! between the core's codec rows and this module's [`BdtEntry`] and
+//! [`FdtEntry`]. Pure state and logic: no async or I/O.
 
-use std::time::{Duration, Instant};
+use std::net::{Ipv4Addr, SocketAddrV4};
+#[cfg(test)]
+use std::time::Duration;
+use std::time::Instant;
 
-use bacnet_types::enums::BvlcResultCode;
-use bacnet_types::error::Error;
-use bytes::{BufMut, BytesMut};
+use bacnet_bip_codec::{self as codec, BdtEntries, BvlcResultCode, FdtEntries};
+use bacnet_bip_core::Arrival;
+use bacnet_bip_core::bbmd::{self as core_bbmd, BdtError, Request};
+use bacnet_time::HostClock;
+use bacnet_types::error::{DecodeError, DecodingKind, Error};
+use bytes::BytesMut;
 
-/// BDT entry wire format size: IP(4) + port(2) + mask(4) = 10 bytes.
-pub const BDT_ENTRY_SIZE: usize = 10;
+use crate::bvll::bvll_error;
 
-/// FDT entry wire format size: IP(4) + port(2) + TTL(2) + remaining(2) = 10 bytes.
-pub const FDT_ENTRY_SIZE: usize = 10;
+mod activation;
+mod forward;
+mod nat;
+mod persist;
+mod policy;
+mod serve;
+mod tables;
+pub(crate) use forward::Forward;
+use nat::NatSetting;
+pub use nat::{NatError, NatTraversal, PrivateRange};
+pub(crate) use persist::{BdtFile, PersistedNat, decode_file, write_atomically};
+use policy::ForeignDeviceRateTracker;
+pub use policy::{FdtCounters, ForeignDevicePolicy};
+pub(crate) use serve::Reply;
+pub(crate) use tables::{GroupChange, LiveTables, lock};
 
-/// A Broadcast Distribution Table entry, one peer BBMD.
+/// Rows the BDT holds, this BBMD's own row included.
+const MAX_BDT: usize = 128;
+/// Registrations the FDT holds.
+const MAX_FDT: usize = 128;
+
+/// Both tables, sized for the host.
+type Tables = core_bbmd::Tables<MAX_BDT, MAX_FDT>;
+
+/// A Broadcast Distribution Table entry — one peer BBMD.
+///
+/// Its wire form is [`crate::bvll::BdtEntry`]; `From` converts both ways.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BdtEntry {
+    /// IPv4 address of the peer BBMD.
     pub ip: [u8; 4],
+    /// UDP port of the peer BBMD.
     pub port: u16,
+    /// Mask applied to the peer's address to derive the directed-broadcast address used when
+    /// forwarding to it (all ones sends unicast).
     pub broadcast_mask: [u8; 4],
 }
 
-/// A Foreign Device Table entry, one registered foreign device.
+/// A Foreign Device Table entry — one registered foreign device.
+///
+/// A copy of a registration, which [`BbmdState::fdt`] makes; changing it
+/// changes nothing in the table. [`FdtEntry::wire_entry_at`] gives its wire
+/// form, [`crate::bvll::FdtEntry`].
 #[derive(Debug, Clone)]
 pub struct FdtEntry {
+    /// IPv4 address of the foreign device.
     pub ip: [u8; 4],
+    /// UDP port of the foreign device.
     pub port: u16,
+    /// Time-to-live in seconds requested at registration; expiry adds a 30-second grace period.
     pub ttl: u16,
+    /// When the registration was last created or renewed.
     pub registered_at: Instant,
 }
 
 impl FdtEntry {
-    /// Grace period in seconds added beyond TTL before expiry.
-    const GRACE_PERIOD: u64 = 30;
+    /// This entry as the core's registration, on a clock whose midpoint is
+    /// the registration time, and that clock.
+    fn registration(&self) -> (core_bbmd::Registration, HostClock) {
+        let clock = HostClock::centred(self.registered_at);
+        let registration = core_bbmd::Registration::new(
+            address(self.ip, self.port),
+            self.ttl,
+            clock.instant(self.registered_at),
+        );
+        (registration, clock)
+    }
+
+    /// Whether this entry has expired (TTL + grace period) relative to `now`.
+    pub fn is_expired_at(&self, now: Instant) -> bool {
+        let (registration, clock) = self.registration();
+        registration.is_expired_at(clock.instant(now))
+    }
 
     /// Whether this entry has expired (TTL + grace period).
     pub fn is_expired(&self) -> bool {
-        let total = self.ttl as u64 + Self::GRACE_PERIOD;
-        self.registered_at.elapsed() > Duration::from_secs(total)
+        self.is_expired_at(Instant::now())
+    }
+
+    /// Seconds remaining including the 30-second grace period relative to `now`.
+    pub fn seconds_remaining_at(&self, now: Instant) -> u16 {
+        let (registration, clock) = self.registration();
+        registration.seconds_remaining_at(clock.instant(now))
     }
 
     /// Seconds remaining including the 30-second grace period.
     pub fn seconds_remaining(&self) -> u16 {
-        let elapsed = self.registered_at.elapsed().as_secs();
-        let total = self.ttl as u64 + Self::GRACE_PERIOD;
-        total.saturating_sub(elapsed).min(u16::MAX as u64) as u16
+        self.seconds_remaining_at(Instant::now())
     }
+
+    /// This entry as a Read-FDT-Ack reports it at `now` (Annex J.2.8.1).
+    pub fn wire_entry_at(&self, now: Instant) -> codec::FdtEntry {
+        let (registration, clock) = self.registration();
+        registration.wire_entry_at(clock.instant(now))
+    }
+}
+
+impl From<&BdtEntry> for codec::BdtEntry {
+    fn from(entry: &BdtEntry) -> Self {
+        Self::new(address(entry.ip, entry.port), entry.broadcast_mask.into())
+    }
+}
+
+impl From<codec::BdtEntry> for BdtEntry {
+    fn from(entry: codec::BdtEntry) -> Self {
+        Self {
+            ip: entry.address.ip().octets(),
+            port: entry.address.port(),
+            broadcast_mask: entry.mask.octets(),
+        }
+    }
+}
+
+/// `ip:port` as a socket address.
+fn address(ip: [u8; 4], port: u16) -> SocketAddrV4 {
+    SocketAddrV4::new(Ipv4Addr::from(ip), port)
+}
+
+/// The host's error for a BDT the core refused, worded as before the core
+/// existed.
+fn bdt_error(error: BdtError) -> Error {
+    Error::Encoding(match error {
+        BdtError::Invalid { entry, reason } => {
+            // A mask under /8 can direct a broadcast to 255.255.255.255,
+            // which this error has always named, and the tests check.
+            let reason = match reason {
+                core_bbmd::EntryError::MaskTooWide => {
+                    "mask prefix too wide (< /8) or limited-broadcast target"
+                }
+                other => other.reason(),
+            };
+            format!("BDT {reason}: {:?}", BdtEntry::from(entry))
+        }
+        BdtError::ConflictingMasks { entry } => {
+            format!("BDT conflicting masks: {:?}", BdtEntry::from(entry))
+        }
+        BdtError::Capacity { needed, available } => {
+            format!("BDT size {needed} exceeds maximum of {available} after self-entry insertion")
+        }
+        other => format!("BDT refused: {other}"),
+    })
+}
+
+/// Validate and canonicalize a BDT candidate (issue #529) without adding the
+/// local BBMD's own row.
+///
+/// Byte-identical duplicates collapse in stable first-seen order; the same
+/// `(ip, port)` with different masks rejects the whole candidate.
+pub(crate) fn canonical_bdt(entries: Vec<BdtEntry>) -> Result<Vec<BdtEntry>, Error> {
+    let rows: Vec<codec::BdtEntry> = entries.iter().map(codec::BdtEntry::from).collect();
+    let mut canonical = rows.clone();
+    let len = core_bbmd::canonicalize(BdtEntries::from_entries(&rows), &mut canonical)
+        .map_err(bdt_error)?;
+    Ok(canonical[..len]
+        .iter()
+        .copied()
+        .map(BdtEntry::from)
+        .collect())
 }
 
 /// An FDT entry decoded from the wire (Read-FDT-ACK payload).
 ///
-/// Unlike [`FdtEntry`], this does not contain an `Instant` field, it carries
+/// Unlike [`FdtEntry`], this does not contain an `Instant` field — it carries
 /// only the wire-format TTL and seconds-remaining values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FdtEntryWire {
+    /// IPv4 address of the foreign device.
     pub ip: [u8; 4],
+    /// UDP port of the foreign device.
     pub port: u16,
+    /// Registration time-to-live in seconds.
     pub ttl: u16,
+    /// Seconds until the entry expires, as reported by the BBMD (includes the grace period).
     pub seconds_remaining: u16,
 }
 
-/// Encode a slice of BDT entries into wire format without needing a `BbmdState` instance.
-pub fn encode_bdt_entries(entries: &[BdtEntry], buf: &mut BytesMut) {
-    buf.reserve(entries.len() * BDT_ENTRY_SIZE);
-    for entry in entries {
-        buf.put_slice(&entry.ip);
-        buf.put_u16(entry.port);
-        buf.put_slice(&entry.broadcast_mask);
+impl From<codec::FdtEntry> for FdtEntryWire {
+    fn from(entry: codec::FdtEntry) -> Self {
+        Self {
+            ip: entry.address.ip().octets(),
+            port: entry.address.port(),
+            ttl: entry.ttl,
+            seconds_remaining: entry.remaining,
+        }
     }
 }
 
-/// Decode FDT entries from a Read-FDT-ACK payload.
-///
-/// Wire format per entry: ip(4) + port(2) + ttl(2) + remaining(2) = 10 bytes.
+/// Append the wire octets of `entries`, a BDT payload (Annex J.2.2.1), to
+/// `buf`. A persisted BDT is stored in this form.
+pub fn encode_bdt_entries(entries: &[BdtEntry], buf: &mut BytesMut) {
+    buf.reserve(entries.len() * codec::BDT_ENTRY_LENGTH);
+    for entry in entries {
+        buf.extend_from_slice(&codec::BdtEntry::from(entry).to_octets());
+    }
+}
+
+/// Decode FDT entries from a Read-FDT-ACK payload (Annex J.2.8.1).
 pub fn decode_fdt(data: &[u8]) -> Result<Vec<FdtEntryWire>, Error> {
-    if !data.len().is_multiple_of(FDT_ENTRY_SIZE) {
-        return Err(Error::decoding(
-            0,
-            format!(
-                "FDT data length {} not a multiple of {}",
-                data.len(),
-                FDT_ENTRY_SIZE
-            ),
+    fdt_from_wire(FdtEntries::from_wire(data).map_err(bvll_error)?)
+}
+
+/// The rows of a BDT a peer sent, refusing more than
+/// [`BbmdState::MAX_BDT_ENTRIES`].
+pub fn bdt_from_wire(table: BdtEntries<'_>) -> Result<Vec<BdtEntry>, Error> {
+    let count = table.len();
+    if count > BbmdState::MAX_BDT_ENTRIES {
+        return Err(table_too_long(
+            "BDT entry count {} exceeds maximum of {}",
+            count,
+            BbmdState::MAX_BDT_ENTRIES,
         ));
     }
-    let count = data.len() / FDT_ENTRY_SIZE;
-    let mut entries = Vec::with_capacity(count);
-    for chunk in data.chunks_exact(FDT_ENTRY_SIZE) {
-        entries.push(FdtEntryWire {
-            ip: [chunk[0], chunk[1], chunk[2], chunk[3]],
-            port: u16::from_be_bytes([chunk[4], chunk[5]]),
-            ttl: u16::from_be_bytes([chunk[6], chunk[7]]),
-            seconds_remaining: u16::from_be_bytes([chunk[8], chunk[9]]),
-        });
-    }
-    Ok(entries)
+    Ok(table.iter().map(BdtEntry::from).collect())
 }
 
-/// BBMD state, BDT and FDT tables with forwarding logic.
+/// The rows of an FDT a BBMD returned, refusing more than
+/// [`BbmdState::MAX_FDT_ENTRIES`].
+pub fn fdt_from_wire(table: FdtEntries<'_>) -> Result<Vec<FdtEntryWire>, Error> {
+    let count = table.len();
+    if count > BbmdState::MAX_FDT_ENTRIES {
+        return Err(table_too_long(
+            "FDT entry count {} exceeds maximum of {}",
+            count,
+            BbmdState::MAX_FDT_ENTRIES,
+        ));
+    }
+    Ok(table.iter().map(FdtEntryWire::from).collect())
+}
+
+/// The refusal of a table of `count` entries past its `max`.
+fn table_too_long(label: &'static str, count: usize, max: usize) -> Error {
+    DecodeError::new(DecodingKind::InvalidEncoding, 0, label)
+        .with_values(count as u64, max as u64)
+        .into()
+}
+
+/// BBMD state: the BDT and FDT, run by `bacnet-bip-core`, and the host's
+/// policy around them.
 #[derive(Debug)]
 pub struct BbmdState {
-    bdt: Vec<BdtEntry>,
-    fdt: Vec<FdtEntry>,
-    local_ip: [u8; 4],
-    local_port: u16,
-    /// Allowed source IPs for management operations (Write-BDT, Delete-FDT).
-    /// Empty = all sources allowed (legacy/default behavior).
+    /// Maps the host clock onto the core's.
+    clock: HostClock,
+    /// Both tables. The BDT holds this BBMD's own B/IP address: the global
+    /// one behind a NAT router, the local one otherwise.
+    tables: Tables,
+    /// The B/IP address of this BBMD's socket on its own subnet.
+    local: SocketAddrV4,
+    /// Whether it runs behind a NAT router, and how it is reached there.
+    nat: NatSetting,
+    /// The mask of the subnet this BBMD's own address is on, when the host
+    /// reports it: a peer's Forwarded-NPDU sent from that subnet at this
+    /// BBMD's own port isn't broadcast on it again (Annex J.4.5).
+    subnet_mask: Option<Ipv4Addr>,
+    /// Whether this BBMD is the only device of its B/IP network on its
+    /// subnet: it then skips the local rebroadcast of forwarded and
+    /// distributed broadcasts (Annex J.4.5, J.7.5).
+    alone_on_subnet: bool,
+    /// Allowed source IPs for Delete-Foreign-Device-Table-Entry.
+    /// Empty means deny all (fail closed).
     management_acl: Vec<[u8; 4]>,
+    /// Explicit policy for foreign device registrations.
+    /// None means fail closed (deny all registrations).
+    foreign_device_policy: Option<ForeignDevicePolicy>,
+    /// The policy kept while BBMD_Accept_FD_Registrations is FALSE, for
+    /// when it is TRUE again.
+    parked_policy: Option<ForeignDevicePolicy>,
+    rate_tracker: ForeignDeviceRateTracker,
+    counters: FdtCounters,
 }
 
 impl BbmdState {
     /// Create a new BBMD with the given local address.
     pub fn new(local_ip: [u8; 4], local_port: u16) -> Self {
         Self {
-            bdt: Vec::new(),
-            fdt: Vec::new(),
-            local_ip,
-            local_port,
+            clock: HostClock::centred(Instant::now()),
+            tables: Tables::new(address(local_ip, local_port)),
+            local: address(local_ip, local_port),
+            nat: NatSetting::default(),
+            subnet_mask: None,
+            alone_on_subnet: false,
             management_acl: Vec::new(),
+            foreign_device_policy: None,
+            parked_policy: None,
+            rate_tracker: ForeignDeviceRateTracker::new(),
+            counters: FdtCounters::default(),
         }
+    }
+
+    /// Enable foreign device registration with the specified policy.
+    pub fn enable_foreign_device_registration(&mut self, policy: ForeignDevicePolicy) {
+        self.foreign_device_policy = Some(policy);
+    }
+
+    /// Set or clear the foreign device registration policy.
+    pub fn set_foreign_device_policy(&mut self, policy: Option<ForeignDevicePolicy>) {
+        self.foreign_device_policy = policy;
+    }
+
+    /// Current foreign device registration policy, if enabled.
+    pub fn foreign_device_policy(&self) -> Option<&ForeignDevicePolicy> {
+        self.foreign_device_policy.as_ref()
+    }
+
+    /// Operational counters for Foreign Device Table management.
+    pub fn fdt_counters(&self) -> FdtCounters {
+        self.counters
+    }
+
+    /// This BBMD's B/IP address (IP and UDP port) on its own subnet: the
+    /// one given to [`Self::new`], or the one a restart of a `0.0.0.0`-bound
+    /// transport chose. Behind a NAT router the BDT knows it by its global
+    /// address instead ([`Self::own_address`]).
+    pub fn local_address(&self) -> SocketAddrV4 {
+        self.local
+    }
+
+    /// [`Self::local_address`] as the octets and port the tests compare.
+    #[cfg(test)]
+    pub(crate) fn local_pair(&self) -> ([u8; 4], u16) {
+        (self.local.ip().octets(), self.local.port())
+    }
+
+    /// Change this BBMD's own B/IP address, keeping the BDT and FDT. Only the
+    /// B/IP transport's restart of a wildcard-bound BBMD calls this.
+    ///
+    /// A self row that [`Self::set_bdt`] appended for the old address moves to
+    /// the new one. A row the BDT lists explicitly stays, and becomes an
+    /// ordinary peer row once it no longer matches. Returns `Error::Encoding`,
+    /// changing nothing, when the new self row would overflow the BDT.
+    /// Behind a NAT router the BDT's own row is the global address, which
+    /// stays.
+    pub(crate) fn set_local_address(&mut self, ip: [u8; 4], port: u16) -> Result<(), Error> {
+        let local = address(ip, port);
+        if !self.nat.enabled {
+            self.tables.bdt.set_own_address(local).map_err(bdt_error)?;
+        }
+        self.local = local;
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -128,86 +368,59 @@ impl BbmdState {
     // -----------------------------------------------------------------------
 
     /// Maximum number of entries in the Broadcast Distribution Table.
-    pub const MAX_BDT_ENTRIES: usize = 128;
+    pub const MAX_BDT_ENTRIES: usize = MAX_BDT;
 
     /// Replace the entire BDT.
     ///
-    /// Returns an error if the number of entries exceeds `MAX_BDT_ENTRIES`.
+    /// Central commit choke point for issue #529: validates and canonicalizes
+    /// the complete candidate before changing the table. Byte-identical
+    /// duplicates collapse in stable first-seen order; the same `(ip, port)`
+    /// with different masks rejects the whole candidate. The local BBMD is
+    /// auto-inserted as `/32` when absent. Any invalid, conflicting, or
+    /// over-capacity candidate returns `Error::Encoding` and preserves the
+    /// previously committed table exactly.
     pub fn set_bdt(&mut self, entries: Vec<BdtEntry>) -> Result<(), Error> {
-        if entries.len() > Self::MAX_BDT_ENTRIES {
-            return Err(Error::Encoding(format!(
-                "BDT size {} exceeds maximum of {}",
-                entries.len(),
-                Self::MAX_BDT_ENTRIES
-            )));
-        }
-        self.bdt = entries;
-        self.ensure_self_in_bdt();
-        Ok(())
-    }
-
-    /// Ensure the local BBMD is included in its own BDT (spec J.4.2).
-    fn ensure_self_in_bdt(&mut self) {
-        let has_self = self
+        let rows: Vec<codec::BdtEntry> = entries.iter().map(codec::BdtEntry::from).collect();
+        self.tables
             .bdt
-            .iter()
-            .any(|e| e.ip == self.local_ip && e.port == self.local_port);
-        if !has_self {
-            self.bdt.push(BdtEntry {
-                ip: self.local_ip,
-                port: self.local_port,
-                broadcast_mask: [0xff, 0xff, 0xff, 0xff],
-            });
-        }
+            .set(BdtEntries::from_entries(&rows))
+            .map_err(bdt_error)
     }
 
-    /// Get the current BDT.
-    pub fn bdt(&self) -> &[BdtEntry] {
-        &self.bdt
+    /// Say whether this BBMD serves a B/IP-M group (Annex J.8.3, #941):
+    /// its own BDT row must then have the all-ones mask, and a BDT whose own
+    /// row has another is refused from now on. Turning it on fails, changing
+    /// nothing, while the own row has another mask.
+    pub(crate) fn set_serves_group(&mut self, serves: bool) -> Result<(), Error> {
+        self.tables.bdt.set_serves_group(serves).map_err(bdt_error)
     }
 
-    /// Encode the BDT for a Read-BDT-ACK payload.
-    pub fn encode_bdt(&self, buf: &mut BytesMut) {
-        buf.reserve(self.bdt.len() * BDT_ENTRY_SIZE);
-        for entry in &self.bdt {
-            buf.put_slice(&entry.ip);
-            buf.put_u16(entry.port);
-            buf.put_slice(&entry.broadcast_mask);
-        }
+    /// Whether this BBMD serves a B/IP-M group (Annex J.8.3): see
+    /// [`BipTransport::set_multicast`](crate::bip::BipTransport::set_multicast).
+    pub fn serves_group(&self) -> bool {
+        self.tables.bdt.serves_group()
     }
 
-    /// Decode a BDT from wire bytes (Write-BDT payload or Read-BDT-ACK payload).
+    /// A copy of the current BDT, this BBMD's own row included.
+    pub fn bdt(&self) -> Vec<BdtEntry> {
+        rows_of(self.tables.bdt.rows())
+    }
+
+    /// The BDT without the self row [`Self::set_bdt`] appended, if it did.
+    pub(crate) fn configured_bdt(&self) -> Vec<BdtEntry> {
+        rows_of(self.tables.bdt.configured_rows())
+    }
+
+    /// The BDT as wire entries, for a Read-BDT-ACK (Annex J.2.4.1).
+    pub fn bdt_wire_entries(&self) -> Vec<codec::BdtEntry> {
+        self.tables.bdt.rows().to_vec()
+    }
+
+    /// Decode a BDT from wire bytes, as a persisted BDT holds it (a Write-BDT
+    /// or Read-BDT-ACK payload), refusing more than
+    /// [`Self::MAX_BDT_ENTRIES`] rows.
     pub fn decode_bdt(data: &[u8]) -> Result<Vec<BdtEntry>, Error> {
-        if !data.len().is_multiple_of(BDT_ENTRY_SIZE) {
-            return Err(Error::decoding(
-                0,
-                format!(
-                    "BDT data length {} not a multiple of {}",
-                    data.len(),
-                    BDT_ENTRY_SIZE
-                ),
-            ));
-        }
-        let count = data.len() / BDT_ENTRY_SIZE;
-        if count > Self::MAX_BDT_ENTRIES {
-            return Err(Error::decoding(
-                0,
-                format!(
-                    "BDT entry count {} exceeds maximum of {}",
-                    count,
-                    Self::MAX_BDT_ENTRIES
-                ),
-            ));
-        }
-        let mut entries = Vec::with_capacity(count);
-        for chunk in data.chunks_exact(BDT_ENTRY_SIZE) {
-            entries.push(BdtEntry {
-                ip: [chunk[0], chunk[1], chunk[2], chunk[3]],
-                port: u16::from_be_bytes([chunk[4], chunk[5]]),
-                broadcast_mask: [chunk[6], chunk[7], chunk[8], chunk[9]],
-            });
-        }
-        Ok(entries)
+        bdt_from_wire(BdtEntries::from_wire(data).map_err(bvll_error)?)
     }
 
     // -----------------------------------------------------------------------
@@ -215,60 +428,91 @@ impl BbmdState {
     // -----------------------------------------------------------------------
 
     /// Maximum number of entries in the Foreign Device Table.
-    const MAX_FDT_ENTRIES: usize = 512;
+    pub const MAX_FDT_ENTRIES: usize = MAX_FDT;
 
-    /// Register or re-register a foreign device.
+    /// Register or re-register a foreign device at the current wall-clock instant.
     pub fn register_foreign_device(&mut self, ip: [u8; 4], port: u16, ttl: u16) -> BvlcResultCode {
-        // Update existing or insert new
-        if let Some(entry) = self.fdt.iter_mut().find(|e| e.ip == ip && e.port == port) {
-            entry.ttl = ttl;
-            entry.registered_at = Instant::now();
-        } else {
-            if self.fdt.len() >= Self::MAX_FDT_ENTRIES {
-                return BvlcResultCode::REGISTER_FOREIGN_DEVICE_NAK;
-            }
-            self.fdt.push(FdtEntry {
-                ip,
-                port,
-                ttl,
-                registered_at: Instant::now(),
-            });
-        }
-        BvlcResultCode::SUCCESSFUL_COMPLETION
+        self.register_foreign_device_at(ip, port, ttl, Instant::now())
     }
 
-    /// Delete a foreign device entry.
+    /// Register or re-register a foreign device at the given `now` instant,
+    /// as a Register-Foreign-Device from `ip:port` is answered.
+    ///
+    /// Without a policy every registration is refused. With one, the core
+    /// purges lapsed entries and checks the time-to-live; then this
+    /// policy's source list and rate limit apply, then the core's
+    /// per-source quota and reserved capacity.
+    pub fn register_foreign_device_at(
+        &mut self,
+        ip: [u8; 4],
+        port: u16,
+        ttl: u16,
+        now: Instant,
+    ) -> BvlcResultCode {
+        let sender = address(ip, port);
+        match self.serve(Request::Register { sender, ttl }, now) {
+            Reply::Result(code) => code,
+            other => unreachable!("a registration is answered with a result, not {other:?}"),
+        }
+    }
+
+    /// Delete a foreign device entry, lapsed or not, on the host's own
+    /// authority: no access list applies.
     pub fn delete_foreign_device(&mut self, ip: [u8; 4], port: u16) -> BvlcResultCode {
-        let before = self.fdt.len();
-        self.fdt.retain(|e| !(e.ip == ip && e.port == port));
-        if self.fdt.len() < before {
+        if self.tables.fdt.delete(address(ip, port)) {
             BvlcResultCode::SUCCESSFUL_COMPLETION
         } else {
             BvlcResultCode::DELETE_FOREIGN_DEVICE_TABLE_ENTRY_NAK
         }
     }
 
-    /// Purge expired FDT entries.
-    pub fn purge_expired(&mut self) {
-        self.fdt.retain(|e| !e.is_expired());
+    /// Purge expired FDT entries at the given instant and return the number removed.
+    pub fn purge_expired_at(&mut self, now: Instant) -> usize {
+        let removed = self.tables.fdt.purge(self.clock.instant(now));
+        self.counters.registrations_expired += removed as u64;
+        removed
     }
 
-    /// Get the current FDT (purges expired entries first).
-    pub fn fdt(&mut self) -> &[FdtEntry] {
-        self.purge_expired();
-        &self.fdt
+    /// Purge expired FDT entries and return the number removed.
+    pub fn purge_expired(&mut self) -> usize {
+        self.purge_expired_at(Instant::now())
     }
 
-    /// Encode the FDT for a Read-FDT-ACK payload.
-    pub fn encode_fdt(&mut self, buf: &mut BytesMut) {
+    /// A copy of the current FDT (purges expired entries first).
+    pub fn fdt(&mut self) -> Vec<FdtEntry> {
         self.purge_expired();
-        buf.reserve(self.fdt.len() * FDT_ENTRY_SIZE);
-        for entry in &self.fdt {
-            buf.put_slice(&entry.ip);
-            buf.put_u16(entry.port);
-            buf.put_u16(entry.ttl);
-            buf.put_u16(entry.seconds_remaining());
-        }
+        self.tables
+            .fdt
+            .registrations()
+            .iter()
+            .map(|registration| FdtEntry {
+                ip: registration.address.ip().octets(),
+                port: registration.address.port(),
+                ttl: registration.ttl,
+                registered_at: self
+                    .clock
+                    .to_std(registration.registered_at)
+                    .unwrap_or(self.clock.origin()),
+            })
+            .collect()
+    }
+
+    /// The FDT as wire entries for a Read-FDT-ACK (Annex J.2.8.1), after
+    /// purging expired entries.
+    pub fn fdt_wire_entries(&mut self) -> Vec<codec::FdtEntry> {
+        self.fdt_wire_entries_at(Instant::now())
+    }
+
+    /// [`Self::fdt_wire_entries`] at `now`.
+    pub(crate) fn fdt_wire_entries_at(&mut self, now: Instant) -> Vec<codec::FdtEntry> {
+        self.purge_expired_at(now);
+        let now = self.clock.instant(now);
+        self.tables
+            .fdt
+            .registrations()
+            .iter()
+            .map(|registration| registration.wire_entry_at(now))
+            .collect()
     }
 
     // -----------------------------------------------------------------------
@@ -277,436 +521,145 @@ impl BbmdState {
 
     /// Check if a sender is a BDT peer.
     pub fn is_bdt_peer(&self, ip: [u8; 4], port: u16) -> bool {
-        self.bdt.iter().any(|e| e.ip == ip && e.port == port)
+        self.tables.bdt.contains(address(ip, port))
     }
 
-    /// Check if a sender is a registered (non-expired) foreign device.
-    pub fn is_registered_foreign_device(&mut self, ip: [u8; 4], port: u16) -> bool {
-        self.purge_expired();
-        self.fdt.iter().any(|e| e.ip == ip && e.port == port)
+    /// Whether a Forwarded-NPDU that this BDT peer sent by unicast is also
+    /// broadcast on this BBMD's subnet (Annex J.4.5): this BBMD's own BDT
+    /// row has the two-hop mask, so peers send to it alone, and the peer
+    /// isn't on this BBMD's subnet at its own port (once the transport has
+    /// the subnet's mask). The sender's own row doesn't matter. One
+    /// that arrives by broadcast never is; see
+    /// [`Tables::rebroadcasts_forwarded`](core_bbmd::Tables::rebroadcasts_forwarded).
+    /// A BBMD that serves a B/IP-M group ([`Self::serves_group`]) passes it
+    /// to the group whatever the peer's subnet (Annex J.8.3).
+    pub fn forwarded_npdu_needs_local_broadcast(&self, ip: [u8; 4], port: u16) -> bool {
+        let sender = address(ip, port);
+        let mask = self.subnet_mask.filter(|_| !self.serves_group());
+        sender != self.tables.bdt.own_address()
+            && self.tables.bdt.contains(sender)
+            && self
+                .tables
+                .rebroadcasts_forwarded(mask, sender, Arrival::Unicast)
+    }
+
+    /// The mask of the subnet this BBMD's own address is on, as the host
+    /// reported it at start; `None` when it didn't.
+    pub(crate) fn subnet_mask(&self) -> Option<Ipv4Addr> {
+        self.subnet_mask
+    }
+
+    /// Set the mask of the subnet this BBMD's own address is on.
+    pub(crate) fn set_subnet_mask(&mut self, mask: Option<Ipv4Addr>) {
+        self.subnet_mask = mask;
+    }
+
+    /// Whether this BBMD is set up as the only device of its B/IP network on
+    /// its subnet ([`Self::set_alone_on_subnet`]).
+    pub fn alone_on_subnet(&self) -> bool {
+        self.alone_on_subnet
+    }
+
+    /// Say whether this BBMD is the only device of its B/IP network on its
+    /// subnet, as a BBMD behind a NAT router often is (Annex J.7.5). When it
+    /// is, a peer's Forwarded-NPDU and a foreign device's
+    /// Distribute-Broadcast-To-Network go only to the peers and foreign
+    /// devices, not to the subnet's broadcast address, where nothing would
+    /// receive them. Annex J.4.5 permits this for the Forwarded-NPDU; the
+    /// Distribute-Broadcast-To-Network case extends it. Off by default: with another device of
+    /// the network on the subnet, that device stops receiving remote
+    /// broadcasts.
+    pub fn set_alone_on_subnet(&mut self, alone: bool) {
+        self.alone_on_subnet = alone;
+    }
+
+    /// Check if a sender is a registered (non-expired) foreign device, for
+    /// tests (#1669).
+    #[cfg(test)]
+    pub(crate) fn is_registered_foreign_device(&mut self, ip: [u8; 4], port: u16) -> bool {
+        let now = Instant::now();
+        self.purge_expired_at(now);
+        let now = self.clock.instant(now);
+        self.tables.fdt.is_registered_at(address(ip, port), now)
     }
 
     // -----------------------------------------------------------------------
     // Management ACL
     // -----------------------------------------------------------------------
 
-    /// Check whether a source IP is allowed to perform management operations
-    /// (Write-BDT, Delete-FDT-Entry). Returns `true` if the ACL is empty
-    /// (all allowed) or the IP is in the ACL.
+    /// Check whether a source IP is allowed to perform Delete-FDT-Entry.
+    /// An empty ACL denies all sources (fail closed).
     pub fn is_management_allowed(&self, source_ip: &[u8; 4]) -> bool {
-        self.management_acl.is_empty() || self.management_acl.contains(source_ip)
+        self.management_acl.contains(source_ip)
     }
 
-    /// Set the management ACL. An empty list means all sources are allowed.
+    /// Set the Delete-FDT-Entry management ACL. An empty list denies all sources.
     pub fn set_management_acl(&mut self, acl: Vec<[u8; 4]>) {
         self.management_acl = acl;
     }
 
-    // -----------------------------------------------------------------------
-    // Forwarding targets
-    // -----------------------------------------------------------------------
-
-    /// Get all (ip, port) targets for forwarding a broadcast, excluding the
-    /// source device and the local BBMD itself. BDT entries use directed
-    /// broadcast: `target = entry.ip | !entry.broadcast_mask`.
-    /// Purges expired FDT entries.
-    pub fn forwarding_targets(
+    #[cfg(test)]
+    pub(crate) fn backdate_foreign_device_for_test(
         &mut self,
-        exclude_ip: [u8; 4],
-        exclude_port: u16,
-    ) -> Vec<([u8; 4], u16)> {
-        self.purge_expired();
-        let mut targets = Vec::new();
-
-        for entry in &self.bdt {
-            // Skip self
-            if entry.ip == self.local_ip && entry.port == self.local_port {
-                continue;
-            }
-            // Skip the original sender
-            if entry.ip == exclude_ip && entry.port == exclude_port {
-                continue;
-            }
-            let directed_broadcast = [
-                entry.ip[0] | !entry.broadcast_mask[0],
-                entry.ip[1] | !entry.broadcast_mask[1],
-                entry.ip[2] | !entry.broadcast_mask[2],
-                entry.ip[3] | !entry.broadcast_mask[3],
-            ];
-            targets.push((directed_broadcast, entry.port));
-        }
-
-        for entry in &self.fdt {
-            if entry.ip == exclude_ip && entry.port == exclude_port {
-                continue;
-            }
-            targets.push((entry.ip, entry.port));
-        }
-
-        targets
+        ip: [u8; 4],
+        port: u16,
+        elapsed: Duration,
+    ) {
+        let mut registration = *self
+            .tables
+            .fdt
+            .get(address(ip, port))
+            .expect("foreign device entry exists");
+        registration.registered_at = self
+            .clock
+            .instant(Instant::now())
+            .saturating_sub(bacnet_bip_core::Duration::saturating_from_core(elapsed));
+        self.tables
+            .fdt
+            .restore(registration)
+            .expect("replaces the entry");
     }
+
+    /// Store `entry` as given, with no policy check, as the tests that
+    /// once pushed onto the old table's `Vec` did.
+    #[cfg(test)]
+    pub(crate) fn insert_fdt_entry_for_test(&mut self, entry: FdtEntry) {
+        let registration = core_bbmd::Registration::new(
+            address(entry.ip, entry.port),
+            entry.ttl,
+            self.clock.instant(entry.registered_at),
+        );
+        self.tables.fdt.restore(registration).expect("FDT has room");
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fdt_len_for_test(&self) -> usize {
+        self.tables.fdt.len()
+    }
+}
+
+/// `rows` as this module's entries.
+fn rows_of(rows: &[codec::BdtEntry]) -> Vec<BdtEntry> {
+    rows.iter().copied().map(BdtEntry::from).collect()
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod activation_tests;
 
-    fn make_bbmd() -> BbmdState {
-        BbmdState::new([192, 168, 1, 1], 0xBAC0)
-    }
+#[cfg(test)]
+mod foreign_device_tests;
 
-    #[test]
-    fn bdt_set_and_get() {
-        let mut bbmd = make_bbmd();
-        let entries = vec![
-            BdtEntry {
-                ip: [192, 168, 1, 1],
-                port: 0xBAC0,
-                broadcast_mask: [255, 255, 255, 255],
-            },
-            BdtEntry {
-                ip: [192, 168, 2, 1],
-                port: 0xBAC0,
-                broadcast_mask: [255, 255, 255, 255],
-            },
-        ];
-        bbmd.set_bdt(entries.clone()).unwrap();
-        assert_eq!(bbmd.bdt().len(), 2);
-        assert_eq!(bbmd.bdt()[0], entries[0]);
-    }
+#[cfg(test)]
+mod nat_tests;
 
-    #[test]
-    fn bdt_encode_decode_round_trip() {
-        let entries = vec![
-            BdtEntry {
-                ip: [10, 0, 1, 1],
-                port: 0xBAC0,
-                broadcast_mask: [255, 255, 255, 0],
-            },
-            BdtEntry {
-                ip: [10, 0, 2, 1],
-                port: 0xBAC0,
-                broadcast_mask: [255, 255, 255, 0],
-            },
-        ];
-        let mut bbmd = make_bbmd();
-        bbmd.set_bdt(entries.clone()).unwrap();
-        // set_bdt auto-inserts self, so 3 entries total
-        assert_eq!(bbmd.bdt().len(), 3);
+#[cfg(test)]
+mod run_tests;
 
-        let mut buf = BytesMut::new();
-        bbmd.encode_bdt(&mut buf);
-        assert_eq!(buf.len(), 30); // 3 * 10 bytes
+#[cfg(test)]
+mod serve_tests;
 
-        let decoded = BbmdState::decode_bdt(&buf).unwrap();
-        assert_eq!(decoded.len(), 3);
-        assert!(decoded.contains(&entries[0]));
-        assert!(decoded.contains(&entries[1]));
-    }
+#[cfg(test)]
+mod tests;
 
-    #[test]
-    fn bdt_decode_invalid_length() {
-        assert!(BbmdState::decode_bdt(&[0; 7]).is_err());
-    }
-
-    #[test]
-    fn register_and_lookup_foreign_device() {
-        let mut bbmd = make_bbmd();
-        let result = bbmd.register_foreign_device([10, 0, 0, 5], 0xBAC0, 60);
-        assert_eq!(result, BvlcResultCode::SUCCESSFUL_COMPLETION);
-        assert_eq!(bbmd.fdt().len(), 1);
-        assert_eq!(bbmd.fdt()[0].ip, [10, 0, 0, 5]);
-        assert_eq!(bbmd.fdt()[0].ttl, 60);
-    }
-
-    #[test]
-    fn re_register_updates_existing() {
-        let mut bbmd = make_bbmd();
-        bbmd.register_foreign_device([10, 0, 0, 5], 0xBAC0, 60);
-        bbmd.register_foreign_device([10, 0, 0, 5], 0xBAC0, 120);
-        assert_eq!(bbmd.fdt().len(), 1);
-        assert_eq!(bbmd.fdt()[0].ttl, 120);
-    }
-
-    #[test]
-    fn delete_foreign_device() {
-        let mut bbmd = make_bbmd();
-        bbmd.register_foreign_device([10, 0, 0, 5], 0xBAC0, 60);
-        let result = bbmd.delete_foreign_device([10, 0, 0, 5], 0xBAC0);
-        assert_eq!(result, BvlcResultCode::SUCCESSFUL_COMPLETION);
-        assert!(bbmd.fdt().is_empty());
-    }
-
-    #[test]
-    fn delete_nonexistent_foreign_device_naks() {
-        let mut bbmd = make_bbmd();
-        let result = bbmd.delete_foreign_device([10, 0, 0, 5], 0xBAC0);
-        assert_eq!(
-            result,
-            BvlcResultCode::DELETE_FOREIGN_DEVICE_TABLE_ENTRY_NAK
-        );
-    }
-
-    #[test]
-    fn expired_entries_purged() {
-        let mut bbmd = make_bbmd();
-        // Insert an entry that's past TTL + grace period (0 + 30 = 30s, elapsed 40s)
-        bbmd.fdt.push(FdtEntry {
-            ip: [10, 0, 0, 5],
-            port: 0xBAC0,
-            ttl: 0,
-            registered_at: Instant::now() - Duration::from_secs(40),
-        });
-        assert!(bbmd.fdt().is_empty());
-    }
-
-    #[test]
-    fn fdt_encode() {
-        let mut bbmd = make_bbmd();
-        bbmd.register_foreign_device([10, 0, 0, 5], 0xBAC0, 60);
-        let mut buf = BytesMut::new();
-        bbmd.encode_fdt(&mut buf);
-        assert_eq!(buf.len(), FDT_ENTRY_SIZE);
-        // IP
-        assert_eq!(&buf[0..4], &[10, 0, 0, 5]);
-        // Port
-        assert_eq!(u16::from_be_bytes([buf[4], buf[5]]), 0xBAC0);
-        // TTL
-        assert_eq!(u16::from_be_bytes([buf[6], buf[7]]), 60);
-    }
-
-    #[test]
-    fn forwarding_targets_excludes_source() {
-        let mut bbmd = BbmdState::new([192, 168, 1, 1], 0xBAC0);
-        bbmd.set_bdt(vec![
-            BdtEntry {
-                ip: [192, 168, 1, 1],
-                port: 0xBAC0,
-                broadcast_mask: [255, 255, 255, 255],
-            },
-            BdtEntry {
-                ip: [192, 168, 2, 1],
-                port: 0xBAC0,
-                broadcast_mask: [255, 255, 255, 255],
-            },
-        ])
-        .unwrap();
-        bbmd.register_foreign_device([10, 0, 0, 5], 0xBAC0, 60);
-
-        // Source is some device on our subnet (not us and not a BDT peer)
-        let targets = bbmd.forwarding_targets([192, 168, 1, 100], 0xBAC0);
-
-        assert_eq!(targets.len(), 2);
-        assert!(targets.contains(&([192, 168, 2, 1], 0xBAC0)));
-        assert!(targets.contains(&([10, 0, 0, 5], 0xBAC0)));
-    }
-
-    #[test]
-    fn forwarding_targets_uses_broadcast_mask() {
-        let mut bbmd = BbmdState::new([192, 168, 1, 1], 0xBAC0);
-        bbmd.set_bdt(vec![
-            BdtEntry {
-                ip: [192, 168, 1, 1],
-                port: 0xBAC0,
-                broadcast_mask: [255, 255, 255, 0],
-            },
-            BdtEntry {
-                ip: [192, 168, 2, 1],
-                port: 0xBAC0,
-                broadcast_mask: [255, 255, 255, 0],
-            },
-        ])
-        .unwrap();
-
-        let targets = bbmd.forwarding_targets([192, 168, 1, 100], 0xBAC0);
-        assert_eq!(targets.len(), 1);
-        assert!(targets.contains(&([192, 168, 2, 255], 0xBAC0)));
-    }
-
-    #[test]
-    fn forwarding_targets_unicast_with_full_mask() {
-        let mut bbmd = BbmdState::new([192, 168, 1, 1], 0xBAC0);
-        bbmd.set_bdt(vec![
-            BdtEntry {
-                ip: [192, 168, 1, 1],
-                port: 0xBAC0,
-                broadcast_mask: [255, 255, 255, 255],
-            },
-            BdtEntry {
-                ip: [10, 0, 0, 1],
-                port: 0xBAC0,
-                broadcast_mask: [255, 255, 255, 255],
-            },
-        ])
-        .unwrap();
-
-        let targets = bbmd.forwarding_targets([192, 168, 1, 100], 0xBAC0);
-        assert_eq!(targets.len(), 1);
-        assert!(targets.contains(&([10, 0, 0, 1], 0xBAC0)));
-    }
-
-    #[test]
-    fn ttl_accepted_as_is() {
-        let mut bbmd = make_bbmd();
-        bbmd.register_foreign_device([10, 0, 0, 5], 0xBAC0, 1);
-        assert_eq!(bbmd.fdt()[0].ttl, 1);
-    }
-
-    #[test]
-    fn set_bdt_auto_inserts_self() {
-        let mut state = BbmdState::new([192, 168, 1, 1], 47808);
-        let entries = vec![BdtEntry {
-            ip: [192, 168, 1, 2],
-            port: 47808,
-            broadcast_mask: [255, 255, 255, 255],
-        }];
-        state.set_bdt(entries).unwrap();
-        assert_eq!(state.bdt().len(), 2);
-        assert!(state
-            .bdt()
-            .iter()
-            .any(|e| e.ip == [192, 168, 1, 1] && e.port == 47808));
-    }
-
-    #[test]
-    fn set_bdt_does_not_duplicate_self() {
-        let mut state = BbmdState::new([192, 168, 1, 1], 0xBAC0);
-        let entries = vec![BdtEntry {
-            ip: [192, 168, 1, 1],
-            port: 0xBAC0,
-            broadcast_mask: [255, 255, 255, 255],
-        }];
-        state.set_bdt(entries).unwrap();
-        assert_eq!(state.bdt().len(), 1); // self already present, no duplicate
-    }
-
-    #[test]
-    fn fdt_grace_period() {
-        let mut bbmd = make_bbmd();
-        // Insert entry that expired based on TTL alone but within grace period
-        bbmd.fdt.push(FdtEntry {
-            ip: [10, 0, 0, 5],
-            port: 0xBAC0,
-            ttl: 60,
-            registered_at: Instant::now() - Duration::from_secs(70), // 10s past TTL, but within 30s grace
-        });
-        assert!(
-            !bbmd.fdt().is_empty(),
-            "should still be alive during grace period"
-        );
-    }
-
-    #[test]
-    fn is_bdt_peer_check() {
-        let mut bbmd = make_bbmd();
-        bbmd.set_bdt(vec![BdtEntry {
-            ip: [10, 0, 0, 1],
-            port: 0xBAC0,
-            broadcast_mask: [255, 255, 255, 255],
-        }])
-        .unwrap();
-        assert!(bbmd.is_bdt_peer([10, 0, 0, 1], 0xBAC0));
-        assert!(!bbmd.is_bdt_peer([10, 0, 0, 2], 0xBAC0));
-    }
-
-    #[test]
-    fn is_registered_foreign_device_check() {
-        let mut bbmd = make_bbmd();
-        bbmd.register_foreign_device([10, 0, 0, 5], 0xBAC0, 60);
-        assert!(bbmd.is_registered_foreign_device([10, 0, 0, 5], 0xBAC0));
-        assert!(!bbmd.is_registered_foreign_device([10, 0, 0, 6], 0xBAC0));
-    }
-
-    #[test]
-    fn seconds_remaining_includes_grace_period() {
-        let mut bbmd = make_bbmd();
-        bbmd.register_foreign_device([10, 0, 0, 5], 0xBAC0, 60);
-        let remaining = bbmd.fdt()[0].seconds_remaining();
-        assert!(
-            remaining <= 90, // TTL(60) + grace(30)
-            "seconds_remaining ({remaining}) must not exceed TTL+grace (90)"
-        );
-        assert!(
-            remaining > 60,
-            "should include grace period (got {remaining})"
-        );
-    }
-
-    #[test]
-    fn management_acl_empty_allows_all() {
-        let bbmd = make_bbmd();
-        assert!(bbmd.is_management_allowed(&[10, 0, 0, 1]));
-        assert!(bbmd.is_management_allowed(&[192, 168, 1, 1]));
-    }
-
-    #[test]
-    fn management_acl_restricts_to_listed_ips() {
-        let mut bbmd = make_bbmd();
-        bbmd.set_management_acl(vec![[10, 0, 0, 1], [10, 0, 0, 2]]);
-        assert!(bbmd.is_management_allowed(&[10, 0, 0, 1]));
-        assert!(bbmd.is_management_allowed(&[10, 0, 0, 2]));
-        assert!(!bbmd.is_management_allowed(&[10, 0, 0, 3]));
-        assert!(!bbmd.is_management_allowed(&[192, 168, 1, 1]));
-    }
-
-    #[test]
-    fn fdt_decode_round_trip() {
-        let mut bbmd = make_bbmd();
-        bbmd.register_foreign_device([10, 0, 0, 5], 0xBAC0, 60);
-        let mut buf = BytesMut::new();
-        bbmd.encode_fdt(&mut buf);
-
-        let entries = decode_fdt(&buf).unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].ip, [10, 0, 0, 5]);
-        assert_eq!(entries[0].port, 0xBAC0);
-        assert_eq!(entries[0].ttl, 60);
-        assert!(entries[0].seconds_remaining <= 90);
-    }
-
-    #[test]
-    fn fdt_decode_invalid_length() {
-        assert!(decode_fdt(&[0; 7]).is_err());
-    }
-
-    #[test]
-    fn encode_bdt_entries_matches_state() {
-        let mut entries = vec![
-            BdtEntry {
-                ip: [10, 0, 1, 1],
-                port: 0xBAC0,
-                broadcast_mask: [255, 255, 255, 0],
-            },
-            BdtEntry {
-                ip: [10, 0, 2, 1],
-                port: 0xBAC0,
-                broadcast_mask: [255, 255, 255, 0],
-            },
-        ];
-
-        let mut buf_state = BytesMut::new();
-        let mut bbmd = make_bbmd();
-        bbmd.set_bdt(entries.clone()).unwrap();
-        bbmd.encode_bdt(&mut buf_state);
-
-        // set_bdt auto-inserts self, so include self in the expected entries
-        entries.push(BdtEntry {
-            ip: [192, 168, 1, 1],
-            port: 0xBAC0,
-            broadcast_mask: [255, 255, 255, 255],
-        });
-        let mut buf_fn = BytesMut::new();
-        encode_bdt_entries(&entries, &mut buf_fn);
-
-        assert_eq!(buf_state, buf_fn);
-    }
-
-    #[test]
-    fn management_acl_clear_restores_open() {
-        let mut bbmd = make_bbmd();
-        bbmd.set_management_acl(vec![[10, 0, 0, 1]]);
-        assert!(!bbmd.is_management_allowed(&[10, 0, 0, 2]));
-        bbmd.set_management_acl(Vec::new());
-        assert!(bbmd.is_management_allowed(&[10, 0, 0, 2]));
-    }
-}
+#[cfg(test)]
+mod validation_tests;

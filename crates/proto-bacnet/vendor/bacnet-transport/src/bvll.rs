@@ -1,334 +1,300 @@
-//! BVLL (BACnet Virtual Link Layer) encode/decode for BACnet/IP (Annex J).
+//! The B/IP transport's side of the BVLL codec (Annex J).
 //!
-//! Wire format (standard):
-//! ```text
-//! [0x81] [function] [length_hi] [length_lo] [payload...]
-//! ```
+//! All BVLL parsing and encoding lives in [`bacnet_bip_codec`]. This module
+//! adds what the hosted transport needs around it: an owned copy of a
+//! received frame ([`BvllMessage`]) for state that outlives the receive
+//! buffer, encoding into `BytesMut`, six-octet B/IP MAC helpers, and
+//! [`bvll_error`], which maps a codec error to [`Error`].
 //!
-//! Wire format (Forwarded-NPDU, function 0x04):
-//! ```text
-//! [0x81] [0x04] [length_hi] [length_lo] [ip0..ip3] [port_hi] [port_lo] [npdu...]
+//! Every codec item that a public transport signature names is re-exported
+//! here under its codec name, so a crate that depends on the transport can
+//! build and read B/IP messages without depending on the codec too: the
+//! message and error types, the function and result codes, the table views
+//! and entries, the address helpers and the wire-length constants.
+//!
+//! [`BdtEntry`] and [`FdtEntry`] here are table rows as they travel on the
+//! wire, with `SocketAddrV4` addresses. They are not
+//! [`bbmd::BdtEntry`](crate::bbmd::BdtEntry) and
+//! [`bbmd::FdtEntry`](crate::bbmd::FdtEntry), the BBMD's own table rows;
+//! `From` impls and [`bbmd::bdt_from_wire`](crate::bbmd::bdt_from_wire)
+//! convert between them. Import one pair by its module path where both are
+//! in scope.
+//!
+//! ```
+//! use bacnet_transport::bvll::{
+//!     decode_bvll, BdtEntries, BdtEntry, Bvll, BvlcFunction, FdtEntries, FdtEntry,
+//!     BDT_ENTRY_LENGTH, FDT_ENTRY_LENGTH, HEADER_LENGTH,
+//! };
+//! use std::net::{Ipv4Addr, SocketAddrV4};
+//!
+//! // Build a Write-Broadcast-Distribution-Table from wire rows.
+//! let peer = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 10), 47808);
+//! let rows = [BdtEntry::new(peer, Ipv4Addr::BROADCAST)];
+//! let write = Bvll::WriteBroadcastDistributionTable(BdtEntries::from_entries(&rows));
+//! let mut wire = [0u8; 64];
+//! let length = write.encode_into(&mut wire).unwrap();
+//! assert_eq!(length, HEADER_LENGTH + BDT_ENTRY_LENGTH);
+//! assert_eq!(decode_bvll(&wire[..length])?.message()?, write);
+//!
+//! // Read the rows of a Read-Foreign-Device-Table-Ack.
+//! let device = FdtEntry::new(peer, 60, 75);
+//! let registered = [device];
+//! let ack = Bvll::ReadForeignDeviceTableAck(FdtEntries::from_entries(&registered));
+//! let length = ack.encode_into(&mut wire).unwrap();
+//! assert_eq!(length, HEADER_LENGTH + FDT_ENTRY_LENGTH);
+//! let received = decode_bvll(&wire[..length])?;
+//! assert_eq!(received.function, BvlcFunction::READ_FOREIGN_DEVICE_TABLE_ACK);
+//! let Bvll::ReadForeignDeviceTableAck(table) = received.message()? else {
+//!     unreachable!("a Read-FDT-Ack");
+//! };
+//! assert_eq!(table.iter().collect::<Vec<_>>(), [device]);
+//! let rows = bacnet_transport::bbmd::fdt_from_wire(table)?;
+//! assert_eq!((rows[0].ttl, rows[0].seconds_remaining), (60, 75));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
-use bacnet_types::enums::BvlcFunction;
-use bacnet_types::error::Error;
-use bytes::{BufMut, Bytes, BytesMut};
+use std::net::{Ipv4Addr, SocketAddrV4};
 
-/// BVLC type byte for BACnet/IP (Annex J).
-pub const BVLC_TYPE_BACNET_IP: u8 = 0x81;
+use bacnet_types::error::{DecodeError, DecodingKind, Error};
+use bytes::{Bytes, BytesMut};
 
-/// Fixed BVLL header length: type(1) + function(1) + length(2).
-pub const BVLL_HEADER_LENGTH: usize = 4;
+pub use bacnet_bip_codec::{
+    BDT_ENTRY_LENGTH, BIP_ADDRESS_LENGTH, BVLC_TYPE_BIP, BdtEntries, BdtEntry, BvlcFunction,
+    BvlcResultCode, Bvll, BvllError, BvllFrame, BvllSink, DEFAULT_PORT, Entries, EntryIter,
+    FDT_ENTRY_LENGTH, FdtEntries, FdtEntry, HEADER_LENGTH, MAX_BVLL_LENGTH, PayloadShape, SinkFull,
+    TableEntry, address_from_octets, address_from_slice, address_to_octets,
+};
 
-/// Originating address length in Forwarded-NPDU: IPv4(4) + port(2).
-pub const FORWARDED_ADDR_LENGTH: usize = 6;
+/// The static label `NAME cannot carry a {}-octet payload` for each named
+/// function of `$Type` listed, or `None` for another value, so a payload
+/// refusal reads as the codec's does without formatting (#1776).
+macro_rules! payload_label {
+    ($function:expr_2021, $Type:ident: $($name:ident),+ $(,)?) => {
+        match $function {
+            $( $Type::$name => Some(concat!(stringify!($name), " cannot carry a {}-octet payload")), )+
+            _ => None,
+        }
+    };
+}
+// The B/IPv6 mapper uses it too.
+#[cfg(feature = "ipv6")]
+pub(crate) use payload_label;
 
-/// A decoded BVLL message.
+/// Map a codec error to the transport's [`Error`].
+///
+/// Decode failures become a static [`Error::Decoding`] at the offset of the
+/// field at fault: 0 for the datagram as a whole, its type octet or a B/IP
+/// address, 1 for the function, 2 for the Length field, 4 for the payload.
+/// The text is the codec's, octets in upper-case hexadecimal (#1803). Encode
+/// failures become [`Error::Encoding`], and so does an error the codec adds
+/// later, until it is placed here.
+pub fn bvll_error(error: BvllError) -> Error {
+    let (offset, label, values) = match error {
+        BvllError::TooShort { length } => (
+            0,
+            "BVLL datagram too short: {} octets, header needs 4",
+            [length as u64, 0],
+        ),
+        BvllError::NotBip { bvlc_type } => (
+            0,
+            "BVLC type {:#04X} is not B/IP (0x81)",
+            [bvlc_type.into(), 0],
+        ),
+        BvllError::TableLength {
+            length,
+            entry_length,
+        } => (
+            0,
+            "table of {} octets is not a whole number of {}-octet entries",
+            [length as u64, entry_length as u64],
+        ),
+        BvllError::AddressLength { length } => (
+            0,
+            "B/IP address must be 6 octets, got {}",
+            [length as u64, 0],
+        ),
+        BvllError::UnknownFunction { function } => {
+            (1, "unknown BVLC function {:#04X}", [function.into(), 0])
+        }
+        BvllError::LengthMismatch { declared, received } => (
+            2,
+            "BVLC length {} does not match the {}-octet datagram",
+            [declared as u64, received as u64],
+        ),
+        BvllError::PayloadLength { function, length } => {
+            let label = payload_label!(
+                function,
+                BvlcFunction: BVLC_RESULT,
+                WRITE_BROADCAST_DISTRIBUTION_TABLE,
+                READ_BROADCAST_DISTRIBUTION_TABLE,
+                READ_BROADCAST_DISTRIBUTION_TABLE_ACK,
+                FORWARDED_NPDU,
+                REGISTER_FOREIGN_DEVICE,
+                READ_FOREIGN_DEVICE_TABLE,
+                READ_FOREIGN_DEVICE_TABLE_ACK,
+                DELETE_FOREIGN_DEVICE_TABLE_ENTRY,
+                DISTRIBUTE_BROADCAST_TO_NETWORK,
+                ORIGINAL_UNICAST_NPDU,
+                ORIGINAL_BROADCAST_NPDU,
+            );
+            return payload_refusal(label, function.to_raw(), length);
+        }
+        _ => return Error::Encoding(error.to_string()),
+    };
+    let mut refused = DecodeError::new(DecodingKind::InvalidEncoding, offset, label);
+    refused.values = values;
+    refused.into()
+}
+
+/// The refusal of a `length`-octet payload its function can't carry, at the
+/// payload's offset, 4: `label` names a named function (see
+/// [`payload_label`]), and an unnamed one is given by its number `raw`.
+/// Shared with the B/IPv6 mapper.
+pub(crate) fn payload_refusal(label: Option<&'static str>, raw: u8, length: usize) -> Error {
+    match label {
+        Some(label) => {
+            DecodeError::new(DecodingKind::InvalidEncoding, 4, label).with_value(length as u64)
+        }
+        None => DecodeError::new(
+            DecodingKind::InvalidEncoding,
+            4,
+            "{} cannot carry a {}-octet payload",
+        )
+        .with_values(raw.into(), length as u64),
+    }
+    .into()
+}
+
+/// An owned copy of a received BVLL frame: the header checked, the payload
+/// kept as received.
+///
+/// [`decode_bvll`] makes one; [`BvllMessage::message`] reads the payload by
+/// its function's layout. The transport keeps one where a frame outlives the
+/// receive buffer, such as a management response handed to the request
+/// waiting for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BvllMessage {
-    /// BVLC function code.
+    /// The function octet.
     pub function: BvlcFunction,
-    /// Payload after the BVLL header (and originating address for forwarded).
-    /// For NPDU-carrying functions, this is the raw NPDU bytes.
-    /// For management functions, this is the function-specific data.
+    /// The octets after the 4-octet header. For a Forwarded-NPDU this
+    /// includes the originating address; [`BvllMessage::npdu`] skips it.
     pub payload: Bytes,
-    /// Originating IPv4 address, only present for FORWARDED_NPDU.
-    pub originating_ip: Option<[u8; 4]>,
-    /// Originating port, only present for FORWARDED_NPDU.
-    pub originating_port: Option<u16>,
 }
 
-/// Encode a standard BVLL frame (all functions except Forwarded-NPDU).
-///
-/// Returns an error if the total frame cannot be represented by the BVLC
-/// 16-bit length field.
-pub fn encode_bvll(
-    buf: &mut BytesMut,
-    function: BvlcFunction,
-    payload: &[u8],
-) -> Result<(), Error> {
-    let total_length = BVLL_HEADER_LENGTH + payload.len();
-    if total_length > u16::MAX as usize {
-        return Err(Error::Encoding(format!(
-            "BVLL frame length {total_length} exceeds 16-bit BVLC length field"
-        )));
-    }
-    buf.reserve(total_length);
-    buf.put_u8(BVLC_TYPE_BACNET_IP);
-    buf.put_u8(function.to_raw());
-    buf.put_u16(total_length as u16);
-    buf.put_slice(payload);
-    Ok(())
-}
-
-/// Encode a Forwarded-NPDU BVLL frame with originating address.
-pub fn encode_bvll_forwarded(
-    buf: &mut BytesMut,
-    ip: [u8; 4],
-    port: u16,
-    npdu: &[u8],
-) -> Result<(), Error> {
-    let total_length = BVLL_HEADER_LENGTH + FORWARDED_ADDR_LENGTH + npdu.len();
-    if total_length > u16::MAX as usize {
-        return Err(Error::Encoding(format!(
-            "BVLL Forwarded-NPDU length {total_length} exceeds 16-bit BVLC length field"
-        )));
-    }
-    buf.reserve(total_length);
-    buf.put_u8(BVLC_TYPE_BACNET_IP);
-    buf.put_u8(BvlcFunction::FORWARDED_NPDU.to_raw());
-    buf.put_u16(total_length as u16);
-    buf.put_slice(&ip);
-    buf.put_u16(port);
-    buf.put_slice(npdu);
-    Ok(())
-}
-
-/// Decode a BVLL frame from raw bytes.
-pub fn decode_bvll(data: &[u8]) -> Result<BvllMessage, Error> {
-    if data.len() < BVLL_HEADER_LENGTH {
-        return Err(Error::decoding(0, "BVLL frame too short"));
-    }
-
-    if data[0] != BVLC_TYPE_BACNET_IP {
-        return Err(Error::decoding(
-            0,
-            format!("BVLL expected type 0x81, got 0x{:02X}", data[0]),
-        ));
-    }
-
-    let function = BvlcFunction::from_raw(data[1]);
-    let length = u16::from_be_bytes([data[2], data[3]]) as usize;
-
-    if length < BVLL_HEADER_LENGTH {
-        return Err(Error::decoding(2, "BVLL length less than header size"));
-    }
-    if length > data.len() {
-        return Err(Error::decoding(
-            2,
-            format!("BVLL length {} exceeds data length {}", length, data.len()),
-        ));
-    }
-
-    if function == BvlcFunction::FORWARDED_NPDU {
-        if length < BVLL_HEADER_LENGTH + FORWARDED_ADDR_LENGTH {
-            return Err(Error::decoding(
-                2,
-                "BVLL Forwarded-NPDU too short for originating address",
-            ));
+impl From<BvllFrame<'_>> for BvllMessage {
+    fn from(frame: BvllFrame<'_>) -> Self {
+        Self {
+            function: frame.function,
+            payload: Bytes::copy_from_slice(frame.payload),
         }
-        let ip = [data[4], data[5], data[6], data[7]];
-        let port = u16::from_be_bytes([data[8], data[9]]);
-        let payload =
-            Bytes::copy_from_slice(&data[BVLL_HEADER_LENGTH + FORWARDED_ADDR_LENGTH..length]);
-
-        Ok(BvllMessage {
-            function,
-            payload,
-            originating_ip: Some(ip),
-            originating_port: Some(port),
-        })
-    } else {
-        let payload = Bytes::copy_from_slice(&data[BVLL_HEADER_LENGTH..length]);
-
-        Ok(BvllMessage {
-            function,
-            payload,
-            originating_ip: None,
-            originating_port: None,
-        })
     }
 }
 
-/// Encode a 6-byte BACnet/IP MAC address from IPv4 + port.
+impl BvllMessage {
+    /// The frame this message holds.
+    pub fn frame(&self) -> BvllFrame<'_> {
+        BvllFrame {
+            function: self.function,
+            payload: &self.payload,
+        }
+    }
+
+    /// Read the payload by the function's layout (Annex J.2).
+    pub fn message(&self) -> Result<Bvll<'_>, Error> {
+        self.frame().message().map_err(bvll_error)
+    }
+
+    /// The NPDU of a well-formed Forwarded-NPDU,
+    /// Distribute-Broadcast-To-Network or Original message, sharing this
+    /// message's buffer.
+    pub fn npdu(&self) -> Option<Bytes> {
+        let npdu = self.message().ok()?.npdu()?;
+        Some(self.payload.slice_ref(npdu))
+    }
+
+    /// The originating address of a well-formed Forwarded-NPDU.
+    pub fn origin(&self) -> Option<SocketAddrV4> {
+        self.message().ok()?.origin()
+    }
+}
+
+/// Decode a datagram's BVLL header into an owned [`BvllMessage`].
+///
+/// The datagram must be one whole B/IP message: BVLC type 0x81 and a Length
+/// field equal to its length. Any function code passes; use
+/// [`BvllMessage::message`] to read the payload.
+pub fn decode_bvll(data: &[u8]) -> Result<BvllMessage, Error> {
+    BvllFrame::decode(data)
+        .map(BvllMessage::from)
+        .map_err(bvll_error)
+}
+
+/// Encode `message` and append it to `buf`.
+///
+/// Fails, leaving `buf` as it was, when the codec refuses the message: one
+/// longer than the 16-bit Length field allows, or a BVLC-Result code that
+/// Annex J.2.1.1 doesn't define.
+pub fn encode_bvll(buf: &mut BytesMut, message: &Bvll<'_>) -> Result<(), Error> {
+    let length = message.encoded_len().map_err(bvll_error)?;
+    buf.reserve(length);
+    message.encode_to_sink(buf).map_err(bvll_error)?;
+    Ok(())
+}
+
+/// Encode a 6-byte BACnet/IP MAC address from IPv4 + port (Annex J.1.2).
 pub fn encode_bip_mac(ip: [u8; 4], port: u16) -> [u8; 6] {
-    let port_bytes = port.to_be_bytes();
-    [ip[0], ip[1], ip[2], ip[3], port_bytes[0], port_bytes[1]]
+    bacnet_bip_codec::address_to_octets(SocketAddrV4::new(Ipv4Addr::from(ip), port))
 }
 
-/// Decode a 6-byte BACnet/IP MAC address into IPv4 + port.
+/// Decode a 6-byte BACnet/IP MAC address into IPv4 + port (Annex J.1.2).
 pub fn decode_bip_mac(mac: &[u8]) -> Result<([u8; 4], u16), Error> {
-    if mac.len() != 6 {
-        return Err(Error::decoding(
-            0,
-            format!("BIP MAC must be 6 bytes, got {}", mac.len()),
-        ));
+    let address = bacnet_bip_codec::address_from_slice(mac).map_err(bvll_error)?;
+    Ok((address.ip().octets(), address.port()))
+}
+
+/// A frame with any function and payload and a matching Length field,
+/// bypassing the codec's checks, for tests that send malformed messages.
+#[cfg(test)]
+pub(crate) fn raw_frame(function: BvlcFunction, payload: &[u8]) -> BytesMut {
+    let length = u16::try_from(4 + payload.len()).expect("test frame fits a Length field");
+    let mut frame = BytesMut::with_capacity(4 + payload.len());
+    frame.extend_from_slice(&[bacnet_bip_codec::BVLC_TYPE_BIP, function.to_raw()]);
+    frame.extend_from_slice(&length.to_be_bytes());
+    frame.extend_from_slice(payload);
+    frame
+}
+
+/// A received Forwarded-NPDU from `origin` carrying `npdu`, for tests.
+#[cfg(test)]
+pub(crate) fn forwarded_message(origin: ([u8; 4], u16), npdu: &[u8]) -> BvllMessage {
+    let mut payload = encode_bip_mac(origin.0, origin.1).to_vec();
+    payload.extend_from_slice(npdu);
+    BvllMessage {
+        function: BvlcFunction::FORWARDED_NPDU,
+        payload: payload.into(),
     }
-    let ip = [mac[0], mac[1], mac[2], mac[3]];
-    let port = u16::from_be_bytes([mac[4], mac[5]]);
-    Ok((ip, port))
+}
+
+/// The wire octets of a Forwarded-NPDU from `origin` carrying `npdu`, for
+/// tests.
+#[cfg(test)]
+pub(crate) fn forwarded_wire(origin: ([u8; 4], u16), npdu: &[u8]) -> BytesMut {
+    let mut wire = BytesMut::new();
+    let message = Bvll::ForwardedNpdu {
+        origin: SocketAddrV4::new(Ipv4Addr::from(origin.0), origin.1),
+        npdu,
+    };
+    encode_bvll(&mut wire, &message).expect("test Forwarded-NPDU encodes");
+    wire
+}
+
+/// A Forwarded-NPDU's origin as the transport's `(ip, port)` pair, for tests.
+#[cfg(test)]
+pub(crate) fn origin_of(message: &BvllMessage) -> Option<([u8; 4], u16)> {
+    message
+        .origin()
+        .map(|origin| (origin.ip().octets(), origin.port()))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn encode_decode_unicast() {
-        let npdu = vec![0x01, 0x00, 0x10, 0x02, 0x03];
-        let mut buf = BytesMut::new();
-        encode_bvll(&mut buf, BvlcFunction::ORIGINAL_UNICAST_NPDU, &npdu)
-            .expect("valid BVLL encoding");
-
-        assert_eq!(buf[0], 0x81);
-        assert_eq!(buf[1], 0x0A);
-        let length = u16::from_be_bytes([buf[2], buf[3]]) as usize;
-        assert_eq!(length, 4 + npdu.len());
-
-        let msg = decode_bvll(&buf).unwrap();
-        assert_eq!(msg.function, BvlcFunction::ORIGINAL_UNICAST_NPDU);
-        assert_eq!(msg.payload, npdu);
-        assert!(msg.originating_ip.is_none());
-        assert!(msg.originating_port.is_none());
-    }
-
-    #[test]
-    fn encode_decode_broadcast() {
-        let npdu = vec![0x01, 0x00];
-        let mut buf = BytesMut::new();
-        encode_bvll(&mut buf, BvlcFunction::ORIGINAL_BROADCAST_NPDU, &npdu)
-            .expect("valid BVLL encoding");
-
-        let msg = decode_bvll(&buf).unwrap();
-        assert_eq!(msg.function, BvlcFunction::ORIGINAL_BROADCAST_NPDU);
-        assert_eq!(msg.payload, npdu);
-    }
-
-    #[test]
-    fn encode_decode_forwarded_npdu() {
-        let npdu = vec![0x01, 0x00, 0x55];
-        let ip = [192, 168, 1, 100];
-        let port = 0xBAC0;
-
-        let mut buf = BytesMut::new();
-        encode_bvll_forwarded(&mut buf, ip, port, &npdu).expect("valid BVLL forwarded encoding");
-
-        assert_eq!(buf[0], 0x81);
-        assert_eq!(buf[1], 0x04);
-        let length = u16::from_be_bytes([buf[2], buf[3]]) as usize;
-        assert_eq!(length, 4 + 6 + npdu.len());
-        assert_eq!(&buf[4..8], &ip);
-        assert_eq!(u16::from_be_bytes([buf[8], buf[9]]), port);
-
-        let msg = decode_bvll(&buf).unwrap();
-        assert_eq!(msg.function, BvlcFunction::FORWARDED_NPDU);
-        assert_eq!(msg.payload, npdu);
-        assert_eq!(msg.originating_ip, Some(ip));
-        assert_eq!(msg.originating_port, Some(port));
-    }
-
-    #[test]
-    fn encode_decode_bvlc_result() {
-        // BVLC-Result with 2-byte result code (successful completion)
-        let result_code = 0x0000u16.to_be_bytes().to_vec();
-        let mut buf = BytesMut::new();
-        encode_bvll(&mut buf, BvlcFunction::BVLC_RESULT, &result_code)
-            .expect("valid BVLL encoding");
-
-        let msg = decode_bvll(&buf).unwrap();
-        assert_eq!(msg.function, BvlcFunction::BVLC_RESULT);
-        assert_eq!(msg.payload, result_code);
-    }
-
-    #[test]
-    fn encode_decode_register_foreign_device() {
-        // 2-byte TTL in seconds
-        let ttl = 60u16.to_be_bytes().to_vec();
-        let mut buf = BytesMut::new();
-        encode_bvll(&mut buf, BvlcFunction::REGISTER_FOREIGN_DEVICE, &ttl)
-            .expect("valid BVLL encoding");
-
-        let msg = decode_bvll(&buf).unwrap();
-        assert_eq!(msg.function, BvlcFunction::REGISTER_FOREIGN_DEVICE);
-        assert_eq!(msg.payload, ttl);
-    }
-
-    #[test]
-    fn encode_decode_empty_payload() {
-        // Read-BDT has no payload
-        let mut buf = BytesMut::new();
-        encode_bvll(
-            &mut buf,
-            BvlcFunction::READ_BROADCAST_DISTRIBUTION_TABLE,
-            &[],
-        )
-        .expect("valid BVLL encoding");
-
-        let msg = decode_bvll(&buf).unwrap();
-        assert_eq!(
-            msg.function,
-            BvlcFunction::READ_BROADCAST_DISTRIBUTION_TABLE
-        );
-        assert!(msg.payload.is_empty());
-    }
-
-    #[test]
-    fn encode_bvll_oversized_payload_errors() {
-        let payload = vec![0; u16::MAX as usize - BVLL_HEADER_LENGTH + 1];
-        let mut buf = BytesMut::new();
-        assert!(encode_bvll(&mut buf, BvlcFunction::ORIGINAL_UNICAST_NPDU, &payload).is_err());
-    }
-
-    #[test]
-    fn encode_bvll_forwarded_oversized_payload_errors() {
-        let payload = vec![0; u16::MAX as usize - BVLL_HEADER_LENGTH - FORWARDED_ADDR_LENGTH + 1];
-        let mut buf = BytesMut::new();
-        assert!(encode_bvll_forwarded(&mut buf, [127, 0, 0, 1], 0xBAC0, &payload).is_err());
-    }
-
-    #[test]
-    fn decode_too_short() {
-        assert!(decode_bvll(&[0x81, 0x0A]).is_err());
-        assert!(decode_bvll(&[]).is_err());
-    }
-
-    #[test]
-    fn decode_wrong_type() {
-        assert!(decode_bvll(&[0x82, 0x0A, 0x00, 0x04]).is_err());
-    }
-
-    #[test]
-    fn decode_length_exceeds_data() {
-        // Claim length is 100, but only 4 bytes of data
-        assert!(decode_bvll(&[0x81, 0x0A, 0x00, 0x64]).is_err());
-    }
-
-    #[test]
-    fn decode_forwarded_too_short_for_address() {
-        // Forwarded-NPDU with length 4 (no room for originating address)
-        assert!(decode_bvll(&[0x81, 0x04, 0x00, 0x04]).is_err());
-    }
-
-    #[test]
-    fn bip_mac_round_trip() {
-        let ip = [10, 0, 1, 42];
-        let port = 0xBAC0;
-        let mac = encode_bip_mac(ip, port);
-        let (decoded_ip, decoded_port) = decode_bip_mac(&mac).unwrap();
-        assert_eq!(decoded_ip, ip);
-        assert_eq!(decoded_port, port);
-    }
-
-    #[test]
-    fn bip_mac_invalid_length() {
-        assert!(decode_bip_mac(&[1, 2, 3]).is_err());
-    }
-
-    #[test]
-    fn wire_format_original_broadcast_who_is() {
-        // A real BACnet/IP Original-Broadcast-NPDU carrying a WhoIs
-        // BVLL: 81 0B 00 08
-        // NPDU: 01 20 FF FF 00 FF (version=1, dest=FFFF:broadcast, hop=255)
-        let npdu = vec![0x01, 0x20, 0xFF, 0xFF, 0x00, 0xFF];
-        let mut buf = BytesMut::new();
-        encode_bvll(&mut buf, BvlcFunction::ORIGINAL_BROADCAST_NPDU, &npdu)
-            .expect("valid BVLL encoding");
-
-        assert_eq!(&buf[..4], &[0x81, 0x0B, 0x00, 0x0A]);
-        assert_eq!(&buf[4..], &npdu);
-
-        let msg = decode_bvll(&buf).unwrap();
-        assert_eq!(msg.function, BvlcFunction::ORIGINAL_BROADCAST_NPDU);
-        assert_eq!(msg.payload, npdu);
-    }
-}
+mod tests;

@@ -5,11 +5,12 @@ use std::time::Duration;
 
 use anyhow::Result;
 use bacnet_client::client::BACnetClient;
+use bacnet_services::who_is::DeviceInstanceRange;
 use bacnet_transport::bip::BipTransport;
 
 use republish_core::model::RefreshOutcome;
 
-use super::ConnCfg;
+use super::{discover_who_is, ConnCfg};
 
 type BacnetIpClient = BACnetClient<BipTransport>;
 
@@ -27,7 +28,7 @@ pub(crate) async fn refresh_device_table(
         return Ok(RefreshOutcome::default());
     }
 
-    client.who_is(None, None).await?;
+    discover_who_is(client, cfg, None).await?;
     tokio::time::sleep(Duration::from_millis(cfg.discovery_window_ms)).await;
 
     let mut unresolved = unresolved_device_instances(client, &requested).await;
@@ -36,7 +37,8 @@ pub(crate) async fn refresh_device_table(
             break;
         }
         for (low_limit, high_limit) in device_instance_ranges(&unresolved) {
-            client.who_is(Some(low_limit), Some(high_limit)).await?;
+            let range = DeviceInstanceRange::new(low_limit, high_limit)?;
+            discover_who_is(client, cfg, Some(range)).await?;
             tokio::time::sleep(REFRESH_TARGETED_WAIT).await;
         }
         unresolved = unresolved_device_instances(client, &requested).await;

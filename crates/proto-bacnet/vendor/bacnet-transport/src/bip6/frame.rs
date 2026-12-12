@@ -1,219 +1,205 @@
-use std::net::{Ipv6Addr, SocketAddrV6};
+//! The B/IPv6 transport's side of the BVLL codec: decoding and encoding with
+//! the transport's [`Error`].
 
-use bacnet_types::error::Error;
-use bytes::{BufMut, Bytes, BytesMut};
+use bacnet_bip_codec::ipv6::{Bvlc6Function, Bvll6, Bvll6Error, decode};
+use bacnet_types::error::{DecodeError, DecodingKind, Error};
+use bytes::BytesMut;
 
-use super::{
-    Bip6Vmac, Bvlc6Frame, Bvlc6Function, BVLC6_HEADER_LENGTH, BVLC6_TYPE,
-    BVLC6_UNICAST_HEADER_LENGTH,
-};
-
-/// Encode a BVLC-IPv6 frame into a buffer.
-pub fn encode_bvlc6(
-    buf: &mut BytesMut,
-    function: Bvlc6Function,
-    source_vmac: &Bip6Vmac,
-    npdu: &[u8],
-) -> Result<(), Error> {
-    let total_length = BVLC6_HEADER_LENGTH + npdu.len();
-    if total_length > u16::MAX as usize {
-        return Err(Error::Encoding(format!(
-            "BVLC6 frame length {total_length} exceeds 16-bit BVLC length field"
-        )));
-    }
-    buf.reserve(total_length);
-    buf.put_u8(BVLC6_TYPE);
-    buf.put_u8(function.to_byte());
-    buf.put_u16(total_length as u16);
-    buf.put_slice(source_vmac);
-    buf.put_slice(npdu);
-    Ok(())
-}
-
-/// Decode a BVLC-IPv6 frame from raw bytes.
-pub fn decode_bvlc6(data: &[u8]) -> Result<Bvlc6Frame, Error> {
-    if data.len() < BVLC6_HEADER_LENGTH {
-        return Err(Error::decoding(
+/// Map a codec error to the transport's [`Error`].
+///
+/// Decode failures become a static [`Error::Decoding`] at the offset of the
+/// field at fault: 0 for the datagram as a whole, its type octet or a
+/// B/IPv6 address, 1 for the function, 2 for the Length field, 4 for the
+/// payload. The text is the codec's, octets in upper-case hexadecimal
+/// (#1803). Encode failures become [`Error::Encoding`], and so does an error
+/// the codec adds later, until it is placed here.
+pub fn bvll6_error(error: Bvll6Error) -> Error {
+    let (offset, label, values) = match error {
+        Bvll6Error::TooShort { length } => (
             0,
-            format!(
-                "BVLC6 frame too short: need {} bytes, have {}",
-                BVLC6_HEADER_LENGTH,
-                data.len()
-            ),
-        ));
-    }
-
-    if data[0] != BVLC6_TYPE {
-        return Err(Error::decoding(
+            "BVLC6 datagram too short: {} octets, header needs 4",
+            [length as u64, 0],
+        ),
+        Bvll6Error::NotBip6 { bvlc_type } => (
             0,
-            format!("BVLC6 expected type 0x82, got 0x{:02X}", data[0]),
-        ));
-    }
-
-    let function = Bvlc6Function::from_byte(data[1]);
-    let length = u16::from_be_bytes([data[2], data[3]]) as usize;
-
-    if length < BVLC6_HEADER_LENGTH {
-        return Err(Error::decoding(2, "BVLC6 length less than header size"));
-    }
-    if length > data.len() {
-        return Err(Error::decoding(
-            2,
-            format!("BVLC6 length {} exceeds data length {}", length, data.len()),
-        ));
-    }
-
-    let mut source_vmac = [0u8; 3];
-    source_vmac.copy_from_slice(&data[4..7]);
-
-    // These message types include a 3-byte destination/target VMAC after the source VMAC
-    let has_dest_vmac = matches!(
-        function,
-        Bvlc6Function::OriginalUnicast
-            | Bvlc6Function::AddressResolution
-            | Bvlc6Function::AddressResolutionAck
-            | Bvlc6Function::VirtualAddressResolutionAck
-    );
-
-    let (destination_vmac, payload_start) = if has_dest_vmac {
-        if length < BVLC6_UNICAST_HEADER_LENGTH {
-            return Err(Error::decoding(
-                7,
-                "BVLC6 frame too short for destination VMAC",
-            ));
+            "BVLC type {:#04X} is not B/IPv6 (0x82)",
+            [bvlc_type.into(), 0],
+        ),
+        Bvll6Error::AddressLength { length } => (
+            0,
+            "B/IPv6 address must be 18 octets, got {}",
+            [length as u64, 0],
+        ),
+        Bvll6Error::UnknownFunction { function } => {
+            (1, "unknown BVLC6 function {:#04X}", [function.into(), 0])
         }
-        let mut dest = [0u8; 3];
-        dest.copy_from_slice(&data[7..10]);
-        (Some(dest), BVLC6_UNICAST_HEADER_LENGTH)
-    } else {
-        (None, BVLC6_HEADER_LENGTH)
+        Bvll6Error::LengthMismatch { declared, received } => (
+            2,
+            "BVLC6 length {} does not match the {}-octet datagram",
+            [declared as u64, received as u64],
+        ),
+        Bvll6Error::PayloadLength { function, length } => {
+            let label = crate::bvll::payload_label!(
+                function,
+                Bvlc6Function: BVLC_RESULT,
+                ORIGINAL_UNICAST_NPDU,
+                ORIGINAL_BROADCAST_NPDU,
+                ADDRESS_RESOLUTION,
+                FORWARDED_ADDRESS_RESOLUTION,
+                ADDRESS_RESOLUTION_ACK,
+                VIRTUAL_ADDRESS_RESOLUTION,
+                VIRTUAL_ADDRESS_RESOLUTION_ACK,
+                FORWARDED_NPDU,
+                REGISTER_FOREIGN_DEVICE,
+                DELETE_FOREIGN_DEVICE_TABLE_ENTRY,
+                DISTRIBUTE_BROADCAST_TO_NETWORK,
+            );
+            return crate::bvll::payload_refusal(label, function.to_raw(), length);
+        }
+        _ => return Error::Encoding(error.to_string()),
     };
-
-    let payload = Bytes::copy_from_slice(&data[payload_start..length]);
-
-    Ok(Bvlc6Frame {
-        function,
-        source_vmac,
-        destination_vmac,
-        payload,
-    })
+    let mut refused = DecodeError::new(DecodingKind::InvalidEncoding, offset, label);
+    refused.values = values;
+    refused.into()
 }
 
-/// Encode a BVLC-IPv6 Original-Unicast-NPDU frame.
-pub fn encode_bvlc6_original_unicast(
-    buf: &mut BytesMut,
-    source_vmac: &Bip6Vmac,
-    dest_vmac: &Bip6Vmac,
-    npdu: &[u8],
-) -> Result<(), Error> {
-    let total_length = BVLC6_UNICAST_HEADER_LENGTH + npdu.len();
-    if total_length > u16::MAX as usize {
-        return Err(Error::Encoding(format!(
-            "BVLC6 Original-Unicast-NPDU length {total_length} exceeds 16-bit BVLC length field"
-        )));
-    }
-    buf.reserve(total_length);
-    buf.put_u8(BVLC6_TYPE);
-    buf.put_u8(Bvlc6Function::OriginalUnicast.to_byte());
-    buf.put_u16(total_length as u16);
-    buf.put_slice(source_vmac);
-    buf.put_slice(dest_vmac);
-    buf.put_slice(npdu);
+/// Decode one datagram as a B/IPv6 BVLL message, borrowing its NPDU.
+///
+/// The datagram must be one whole message: BVLC type 0x82, a Length field
+/// equal to its length, a function Annex U defines, and a payload of that
+/// function's length. Field values are not judged.
+pub fn decode_bvll6(data: &[u8]) -> Result<Bvll6<'_>, Error> {
+    decode(data).map_err(bvll6_error)
+}
+
+/// Encode `message` and append it to `buf`.
+///
+/// Fails, leaving `buf` as it was, when the codec refuses the message: one
+/// longer than the 16-bit Length field allows, or a BVLC-Result code that
+/// Annex U.2.1.1 doesn't define.
+pub fn encode_bvll6(buf: &mut BytesMut, message: &Bvll6<'_>) -> Result<(), Error> {
+    let length = message.encoded_len().map_err(bvll6_error)?;
+    buf.reserve(length);
+    message.encode_to_sink(buf).map_err(bvll6_error)?;
     Ok(())
 }
 
-/// Encode a BVLC-IPv6 Original-Broadcast-NPDU frame.
-pub fn encode_bvlc6_original_broadcast(
-    buf: &mut BytesMut,
-    source_vmac: &Bip6Vmac,
-    npdu: &[u8],
-) -> Result<(), Error> {
-    encode_bvlc6(buf, Bvlc6Function::OriginalBroadcast, source_vmac, npdu)
+/// `message` encoded into a buffer of its own.
+pub(super) fn encoded(message: &Bvll6<'_>) -> Result<BytesMut, Error> {
+    let mut buf = BytesMut::new();
+    encode_bvll6(&mut buf, message)?;
+    Ok(buf)
 }
 
-/// Encode a BVLC-IPv6 Virtual-Address-Resolution frame (7 bytes, no payload).
-///
-/// Per spec Clause U.2.7: type(1) + function(1) + length(2) + source_vmac(3) = 7.
-pub fn encode_virtual_address_resolution(source_vmac: &Bip6Vmac) -> BytesMut {
-    let mut buf = BytesMut::with_capacity(BVLC6_HEADER_LENGTH);
-    encode_bvlc6(
-        &mut buf,
-        Bvlc6Function::VirtualAddressResolution,
-        source_vmac,
-        &[], // no payload
-    )
-    .expect("empty Virtual-Address-Resolution frame fits in BVLC6 length field");
-    buf
+/// A datagram with any function and payload and a matching Length field,
+/// bypassing the codec's checks, for tests that send malformed messages.
+#[cfg(test)]
+pub(super) fn raw_frame(function: u8, payload: &[u8]) -> BytesMut {
+    let length = u16::try_from(4 + payload.len()).expect("test frame fits a Length field");
+    let mut frame = BytesMut::with_capacity(4 + payload.len());
+    frame.extend_from_slice(&[bacnet_bip_codec::ipv6::BVLC_TYPE_BIP6, function]);
+    frame.extend_from_slice(&length.to_be_bytes());
+    frame.extend_from_slice(payload);
+    frame
 }
 
-/// Encode a BVLC-IPv6 Virtual-Address-Resolution-Ack frame (10 bytes).
-///
-/// Per spec Clause U.2.7A: includes the requester's VMAC as destination.
-/// type(1) + function(1) + length(2) + source_vmac(3) + dest_vmac(3) = 10.
-pub fn encode_virtual_address_resolution_ack(
-    source_vmac: &Bip6Vmac,
-    dest_vmac: &Bip6Vmac,
-) -> BytesMut {
-    let mut buf = BytesMut::with_capacity(BVLC6_UNICAST_HEADER_LENGTH);
-    buf.put_u8(BVLC6_TYPE);
-    buf.put_u8(Bvlc6Function::VirtualAddressResolutionAck.to_byte());
-    buf.put_u16(BVLC6_UNICAST_HEADER_LENGTH as u16);
-    buf.put_slice(source_vmac);
-    buf.put_slice(dest_vmac);
-    buf
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Encode a BVLC-IPv6 Address-Resolution frame (10 bytes).
-///
-/// Per spec Clause U.2.4: includes the target VMAC to resolve.
-pub fn encode_address_resolution(source_vmac: &Bip6Vmac, target_vmac: &Bip6Vmac) -> BytesMut {
-    let mut buf = BytesMut::with_capacity(BVLC6_UNICAST_HEADER_LENGTH);
-    buf.put_u8(BVLC6_TYPE);
-    buf.put_u8(Bvlc6Function::AddressResolution.to_byte());
-    buf.put_u16(BVLC6_UNICAST_HEADER_LENGTH as u16);
-    buf.put_slice(source_vmac);
-    buf.put_slice(target_vmac);
-    buf
-}
-
-/// Encode a BVLC-IPv6 Address-Resolution-Ack frame (10 bytes).
-///
-/// Per spec Clause U.2.5: includes the requester's VMAC as destination.
-pub fn encode_address_resolution_ack(source_vmac: &Bip6Vmac, dest_vmac: &Bip6Vmac) -> BytesMut {
-    let mut buf = BytesMut::with_capacity(BVLC6_UNICAST_HEADER_LENGTH);
-    buf.put_u8(BVLC6_TYPE);
-    buf.put_u8(Bvlc6Function::AddressResolutionAck.to_byte());
-    buf.put_u16(BVLC6_UNICAST_HEADER_LENGTH as u16);
-    buf.put_slice(source_vmac);
-    buf.put_slice(dest_vmac);
-    buf
-}
-
-/// Extract the NPDU from a ForwardedNpdu payload.
-///
-/// ForwardedNpdu payload layout:
-///   Original-Source-Virtual-Address(3) + Original-Source-B/IPv6-Address(18) + NPDU.
-/// Returns the originating VMAC, originating B/IPv6 address, and NPDU bytes.
-pub fn decode_forwarded_npdu_payload(
-    payload: &[u8],
-) -> Result<(Bip6Vmac, SocketAddrV6, &[u8]), Error> {
-    if payload.len() < 21 {
-        return Err(Error::decoding(
-            0,
-            format!(
-                "ForwardedNpdu payload too short: need at least 21 bytes, have {}",
-                payload.len()
+    #[test]
+    fn codec_errors_map_to_their_field() {
+        let decoding = [
+            (
+                Bvll6Error::TooShort { length: 2 },
+                0,
+                "BVLC6 datagram too short: 2 octets, header needs 4",
             ),
-        ));
+            (
+                Bvll6Error::NotBip6 { bvlc_type: 0x81 },
+                0,
+                "BVLC type 0x81 is not B/IPv6 (0x82)",
+            ),
+            (
+                Bvll6Error::AddressLength { length: 6 },
+                0,
+                "B/IPv6 address must be 18 octets, got 6",
+            ),
+            (
+                Bvll6Error::UnknownFunction { function: 0x0B },
+                1,
+                "unknown BVLC6 function 0x0B",
+            ),
+            (
+                Bvll6Error::LengthMismatch {
+                    declared: 7,
+                    received: 8,
+                },
+                2,
+                "BVLC6 length 7 does not match the 8-octet datagram",
+            ),
+            (
+                Bvll6Error::PayloadLength {
+                    function: Bvlc6Function::FORWARDED_NPDU,
+                    length: 3,
+                },
+                4,
+                "FORWARDED_NPDU cannot carry a 3-octet payload",
+            ),
+            (
+                Bvll6Error::PayloadLength {
+                    function: Bvlc6Function::from_raw(0x7F),
+                    length: 3,
+                },
+                4,
+                "127 cannot carry a 3-octet payload",
+            ),
+        ];
+        for (error, offset, text) in decoding {
+            match bvll6_error(error) {
+                Error::Decoding(refused) => {
+                    assert_eq!(refused.offset, offset, "{error:?}");
+                    assert_eq!(refused.message().to_string(), text, "{error:?}");
+                }
+                other => panic!("{error:?} mapped to {other:?}"),
+            }
+            // The hex octets read as the codec's own text does (#1803).
+            if matches!(
+                error,
+                Bvll6Error::NotBip6 { .. } | Bvll6Error::UnknownFunction { .. }
+            ) {
+                assert_eq!(text, error.to_string());
+            }
+        }
+        let encoding = [
+            Bvll6Error::TooLong { length: 65536 },
+            Bvll6Error::UndefinedResultCode { code: 0x10 },
+            Bvll6Error::BufferExhausted {
+                needed: 9,
+                available: 0,
+            },
+        ];
+        for error in encoding {
+            assert!(
+                matches!(bvll6_error(error), Error::Encoding(ref message) if *message == error.to_string()),
+                "{error:?}"
+            );
+        }
     }
-    let mut originating_vmac = [0u8; 3];
-    originating_vmac.copy_from_slice(&payload[..3]);
 
-    let mut ipv6_bytes = [0u8; 16];
-    ipv6_bytes.copy_from_slice(&payload[3..19]);
-    let ipv6_addr = Ipv6Addr::from(ipv6_bytes);
-    let port = u16::from_be_bytes([payload[19], payload[20]]);
-    let source_addr = SocketAddrV6::new(ipv6_addr, port, 0, 0);
+    #[test]
+    fn a_refused_message_leaves_the_buffer_as_it_was() {
+        use bacnet_bip_codec::ipv6::{Bip6Vmac, Bvlc6ResultCode};
 
-    Ok((originating_vmac, source_addr, &payload[21..]))
+        let mut buf = BytesMut::from(&[0xAA][..]);
+        let undefined = Bvll6::BvlcResult {
+            source: Bip6Vmac::new([1, 2, 3]),
+            code: Bvlc6ResultCode::from_raw(0x0010),
+        };
+        assert!(matches!(
+            encode_bvll6(&mut buf, &undefined),
+            Err(Error::Encoding(_))
+        ));
+        assert_eq!(buf[..], [0xAA]);
+    }
 }

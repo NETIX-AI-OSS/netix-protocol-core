@@ -18,12 +18,13 @@ Third-party components with different licenses
 
 2. bacnet-transport (vendored, patched)
    Location: crates/proto-bacnet/vendor/bacnet-transport
-   Origin: the rusty-bacnet project.
+   Origin: rusty-bacnet 0.15.0, commit 7b7eaa68c261f5706030316adc47974fffed4309.
    License: MIT (see crates/proto-bacnet/vendor/bacnet-transport/LICENSE).
    Patch: keeps the broadcast destination port at 47808 when the local bind
    port is ephemeral (port = 0); upstream sends broadcasts to the ephemeral
    bind port, which breaks BACnet Who-Is discovery from an ephemeral-port client.
-   The netix-republisher binary repo vendors its own copy of this patched crate.
+   Windows UDP receive error handling comes from the upstream 0.15 release.
+   The netix-republisher binary repo vendors its own copy for its pinned protocol release.
 
 3. tokio-modbus
    Used by: crates/proto-modbus (when built with the `republish` feature).

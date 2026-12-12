@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/proto-api", "crates/sim-core", "crates/proto-bacnet", "crates/proto-modbus", "crates/proto-opcua", "crates/republish-core"]
 exclude = ["crates/proto-bacnet/fuzz"]
 
-# Patched bacnet-transport for ephemeral-port broadcast; re-applied downstream.
+# Patched bacnet-transport for explicit interface binding and ephemeral-port broadcast.
 [patch.crates-io]
 bacnet-transport = { path = "crates/proto-bacnet/vendor/bacnet-transport" }
 
@@ -11,7 +11,7 @@ bacnet-transport = { path = "crates/proto-bacnet/vendor/bacnet-transport" }
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-rust-version = "1.93"
+rust-version = "1.95"
 repository = "https://github.com/NETIX-AI-OSS/netix-protocol-core"
 
 [workspace.dependencies]
