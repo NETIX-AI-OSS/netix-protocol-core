@@ -63,23 +63,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn single_ip_returns_one_address() {
-        let addrs = parse_host_targets("192.168.1.10", 256).unwrap();
-        assert_eq!(addrs, vec![Ipv4Addr::new(192, 168, 1, 10)]);
-    }
+    fn parse_host_targets_handles_ip_dns_cidr_and_errors() {
+        assert_eq!(
+            parse_host_targets("192.168.1.10", 256).unwrap(),
+            vec![Ipv4Addr::new(192, 168, 1, 10)]
+        );
+        let loopback = parse_host_targets("localhost", 256).unwrap();
+        assert!(!loopback.is_empty() && loopback.iter().all(|a| a.is_loopback()));
 
-    #[test]
-    fn localhost_resolves_via_dns() {
-        let addrs = parse_host_targets("localhost", 256).unwrap();
-        assert!(!addrs.is_empty());
-        assert!(addrs.iter().all(|addr| addr.is_loopback()));
-    }
+        let slash30 = parse_host_targets("192.168.1.3/30", 256).unwrap();
+        assert_eq!(slash30.len(), 4);
+        assert_eq!(slash30[0], Ipv4Addr::new(192, 168, 1, 0));
+        assert_eq!(slash30[3], Ipv4Addr::new(192, 168, 1, 3));
 
-    #[test]
-    fn cidr_expands_with_cap() {
-        let addrs = parse_host_targets("192.168.1.0/30", 256).unwrap();
-        assert_eq!(addrs.len(), 4);
-        assert_eq!(addrs[0], Ipv4Addr::new(192, 168, 1, 0));
-        assert_eq!(addrs[3], Ipv4Addr::new(192, 168, 1, 3));
+        // max_hosts caps larger CIDR blocks, including /0.
+        assert_eq!(parse_host_targets("10.0.0.0/24", 3).unwrap().len(), 3);
+        assert_eq!(
+            parse_host_targets("0.0.0.0/0", 2).unwrap(),
+            vec![Ipv4Addr::new(0, 0, 0, 0), Ipv4Addr::new(0, 0, 0, 1)]
+        );
+
+        assert!(parse_host_targets("   ", 256).is_err());
+        assert!(parse_host_targets("192.168.1.0/33", 256).is_err());
+        assert!(parse_host_targets("not-an-ip/24", 256).is_err());
     }
 }

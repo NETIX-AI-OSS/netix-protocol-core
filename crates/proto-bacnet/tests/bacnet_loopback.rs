@@ -31,9 +31,7 @@ const DEVICE_INSTANCE: u32 = 5678;
 #[tokio::test]
 async fn collects_discovered_device_from_iam() {
     let (mut client, mut server_net, _server_rx) = start_pair(500).await;
-
-    send_i_am(&mut server_net, client.local_mac(), DEVICE_INSTANCE).await;
-    sleep(Duration::from_millis(100)).await;
+    announce_device(&client, &mut server_net, DEVICE_INSTANCE).await;
 
     let devices = collect_discovered_devices(&client).await;
 
@@ -48,8 +46,7 @@ async fn collects_discovered_device_from_iam() {
 #[tokio::test]
 async fn scans_object_metadata_best_effort() {
     let (mut client, mut server_net, mut server_rx) = start_pair(500).await;
-    send_i_am(&mut server_net, client.local_mac(), DEVICE_INSTANCE).await;
-    sleep(Duration::from_millis(100)).await;
+    announce_device(&client, &mut server_net, DEVICE_INSTANCE).await;
 
     let server = tokio::spawn(async move {
         for _ in 0..6 {
@@ -66,7 +63,7 @@ async fn scans_object_metadata_best_effort() {
                 ConfirmedServiceChoice::READ_PROPERTY
             );
             let rp = ReadPropertyRequest::decode(&request.service_request).unwrap();
-            let value = read_property_value(&rp);
+            let value = read_property_value(&rp, false);
             send_read_property_ack(
                 &mut server_net,
                 &received.source_mac,
@@ -101,8 +98,7 @@ async fn scans_object_metadata_best_effort() {
 #[tokio::test]
 async fn polls_present_value_with_rpm() {
     let (mut client, mut server_net, mut server_rx) = start_pair(500).await;
-    send_i_am(&mut server_net, client.local_mac(), DEVICE_INSTANCE).await;
-    sleep(Duration::from_millis(100)).await;
+    announce_device(&client, &mut server_net, DEVICE_INSTANCE).await;
 
     let server = tokio::spawn(async move {
         let received = timeout(Duration::from_secs(2), server_rx.recv())
@@ -119,7 +115,13 @@ async fn polls_present_value_with_rpm() {
         );
         let rpm = ReadPropertyMultipleRequest::decode(&request.service_request).unwrap();
         assert_eq!(rpm.list_of_read_access_specs.len(), 1);
-        send_rpm_ack(&mut server_net, &received.source_mac, request.invoke_id).await;
+        send_rpm_ack(
+            &mut server_net,
+            &received.source_mac,
+            request.invoke_id,
+            vec![rpm_result(PropertyIdentifier::PRESENT_VALUE, real(72.0))],
+        )
+        .await;
         server_net.stop().await.unwrap();
     });
 
@@ -138,9 +140,8 @@ async fn polls_present_value_with_rpm() {
 
 #[tokio::test]
 async fn falls_back_to_single_read_after_rpm_timeout() {
-    let (mut client, mut server_net, mut server_rx) = start_pair(150).await;
-    send_i_am(&mut server_net, client.local_mac(), DEVICE_INSTANCE).await;
-    sleep(Duration::from_millis(100)).await;
+    let (mut client, mut server_net, mut server_rx) = start_pair(100).await;
+    announce_device(&client, &mut server_net, DEVICE_INSTANCE).await;
 
     let server = tokio::spawn(async move {
         let rpm = timeout(Duration::from_secs(2), server_rx.recv())
@@ -202,8 +203,7 @@ async fn falls_back_to_single_read_after_rpm_timeout() {
 async fn discovers_identity_faithful_key_and_tag_path() {
     // device_key from OBJECT_NAME, tag_path from DESCRIPTION, no prefix.
     let (mut client, mut server_net, mut server_rx) = start_pair(500).await;
-    send_i_am(&mut server_net, client.local_mac(), DEVICE_INSTANCE).await;
-    sleep(Duration::from_millis(100)).await;
+    announce_device(&client, &mut server_net, DEVICE_INSTANCE).await;
 
     let server = tokio::spawn(async move {
         // resolve_device_key reads OBJECT_NAME; browse batches RPM per object.
@@ -219,7 +219,7 @@ async fn discovers_identity_faithful_key_and_tag_path() {
             match request.service_choice {
                 ConfirmedServiceChoice::READ_PROPERTY => {
                     let rp = ReadPropertyRequest::decode(&request.service_request).unwrap();
-                    let value = identity_read_property_value(&rp);
+                    let value = read_property_value(&rp, true);
                     send_read_property_ack(
                         &mut server_net,
                         &received.source_mac,
@@ -230,8 +230,24 @@ async fn discovers_identity_faithful_key_and_tag_path() {
                     .await;
                 }
                 ConfirmedServiceChoice::READ_PROPERTY_MULTIPLE => {
-                    send_identity_rpm_ack(&mut server_net, &received.source_mac, request.invoke_id)
-                        .await;
+                    send_rpm_ack(
+                        &mut server_net,
+                        &received.source_mac,
+                        request.invoke_id,
+                        vec![
+                            rpm_result(
+                                PropertyIdentifier::OBJECT_NAME,
+                                character_string("ahu-12-001 discharge air temp"),
+                            ),
+                            rpm_result(
+                                PropertyIdentifier::DESCRIPTION,
+                                character_string("discharge-air-temp"),
+                            ),
+                            rpm_result(PropertyIdentifier::UNITS, enumerated(62)),
+                            rpm_result(PropertyIdentifier::PRESENT_VALUE, real(14.0)),
+                        ],
+                    )
+                    .await;
                     break;
                 }
                 other => panic!("unexpected service choice: {other:?}"),
@@ -249,22 +265,31 @@ async fn discovers_identity_faithful_key_and_tag_path() {
     assert_eq!(points.len(), 1);
     assert_eq!(points[0].device_key, "ahu-12");
     assert_eq!(points[0].description.as_deref(), Some("discharge-air-temp"));
-    // The suggested tag path is the clean role from DESCRIPTION, not prefixed.
     assert_eq!(points[0].suggested_tag_path, "discharge-air-temp");
 
     server.await.unwrap();
     client.stop().await.unwrap();
 }
 
-/// Answers the Device object's reads during discovery: OBJECT_NAME always, VENDOR_NAME and MODEL_NAME only when
-/// `identifies` (a device that ignores them leaves the client to time out).
+/// Answers the Device object's reads during discovery: OBJECT_NAME always, VENDOR_NAME and MODEL_NAME only when `identifies`.
 fn spawn_device_identity_server(
     mut server_net: NetworkLayer<BipTransport>,
     mut server_rx: tokio::sync::mpsc::Receiver<ReceivedApdu>,
     identifies: bool,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        while let Ok(Some(received)) = timeout(Duration::from_secs(3), server_rx.recv()).await {
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(async move {
+        loop {
+            let received = tokio::select! {
+                _ = &mut shutdown_rx => break,
+                msg = timeout(Duration::from_secs(3), server_rx.recv()) => match msg {
+                    Ok(Some(received)) => received,
+                    _ => break,
+                },
+            };
             let Apdu::ConfirmedRequest(request) = apdu::decode_apdu(received.apdu.clone()).unwrap()
             else {
                 panic!("expected confirmed request");
@@ -290,22 +315,21 @@ fn spawn_device_identity_server(
             .await;
         }
         server_net.stop().await.unwrap();
-    })
+    });
+    (shutdown_tx, handle)
 }
 
 #[tokio::test]
 async fn discovery_reports_the_device_objects_vendor_and_model() {
     let (mut client, mut server_net, server_rx) = start_pair(500).await;
-    send_i_am(&mut server_net, client.local_mac(), DEVICE_INSTANCE).await;
-    sleep(Duration::from_millis(100)).await;
-    let server = spawn_device_identity_server(server_net, server_rx, true);
+    announce_device(&client, &mut server_net, DEVICE_INSTANCE).await;
+    let (shutdown, server) = spawn_device_identity_server(server_net, server_rx, true);
 
     let devices = discover_devices_with_client(&client).await;
 
     assert_eq!(devices.len(), 1);
     assert_eq!(devices[0].key, "ahu-12");
     assert_eq!(devices[0].instance, Some(DEVICE_INSTANCE));
-    // The I-Am's vendor-identifier, kept as a number beside the detail line older readers parse.
     assert_eq!(devices[0].vendor_id, Some(42));
     assert_eq!(
         devices[0].detail,
@@ -314,16 +338,16 @@ async fn discovery_reports_the_device_objects_vendor_and_model() {
     assert_eq!(devices[0].vendor_name.as_deref(), Some("Honeywell"));
     assert_eq!(devices[0].model_name.as_deref(), Some("Spyder PUL6438S"));
 
+    let _ = shutdown.send(());
     client.stop().await.unwrap();
     server.await.unwrap();
 }
 
 #[tokio::test]
 async fn discovery_keeps_a_device_that_will_not_name_its_vendor() {
-    let (mut client, mut server_net, server_rx) = start_pair(300).await;
-    send_i_am(&mut server_net, client.local_mac(), DEVICE_INSTANCE).await;
-    sleep(Duration::from_millis(100)).await;
-    let server = spawn_device_identity_server(server_net, server_rx, false);
+    let (mut client, mut server_net, server_rx) = start_pair(150).await;
+    announce_device(&client, &mut server_net, DEVICE_INSTANCE).await;
+    let (shutdown, server) = spawn_device_identity_server(server_net, server_rx, false);
 
     let devices = discover_devices_with_client(&client).await;
 
@@ -333,33 +357,27 @@ async fn discovery_keeps_a_device_that_will_not_name_its_vendor() {
     assert_eq!(devices[0].vendor_name, None);
     assert_eq!(devices[0].model_name, None);
 
+    let _ = shutdown.send(());
     client.stop().await.unwrap();
     server.await.unwrap();
 }
 
-fn identity_read_property_value(request: &ReadPropertyRequest) -> Vec<u8> {
-    match (
-        request.object_identifier.object_type(),
-        request.property_identifier,
-        request.property_array_index,
-    ) {
-        (ObjectType::DEVICE, PropertyIdentifier::OBJECT_NAME, None) => {
-            character_string("ahu-12-001")
+async fn announce_device(
+    client: &BACnetClient<BipTransport>,
+    server_net: &mut NetworkLayer<BipTransport>,
+    device_instance: u32,
+) {
+    send_i_am(server_net, client.local_mac(), device_instance).await;
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if !collect_discovered_devices(client).await.is_empty() {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
         }
-        (ObjectType::DEVICE, PropertyIdentifier::OBJECT_LIST, Some(0)) => unsigned(1),
-        (ObjectType::DEVICE, PropertyIdentifier::OBJECT_LIST, Some(1)) => {
-            object_id(ObjectType::ANALOG_INPUT, 1)
-        }
-        (ObjectType::ANALOG_INPUT, PropertyIdentifier::OBJECT_NAME, None) => {
-            character_string("ahu-12-001 discharge air temp")
-        }
-        (ObjectType::ANALOG_INPUT, PropertyIdentifier::DESCRIPTION, None) => {
-            character_string("discharge-air-temp")
-        }
-        (ObjectType::ANALOG_INPUT, PropertyIdentifier::UNITS, None) => enumerated(62),
-        (ObjectType::ANALOG_INPUT, PropertyIdentifier::PRESENT_VALUE, None) => real(14.0),
-        other => panic!("unexpected read-property request: {other:?}"),
-    }
+    })
+    .await
+    .expect("client did not cache I-Am in time");
 }
 
 async fn start_pair(
@@ -436,68 +454,25 @@ async fn send_read_property_ack(
     .await;
 }
 
+fn rpm_result(property_identifier: PropertyIdentifier, value: Vec<u8>) -> ReadResultElement {
+    ReadResultElement {
+        property_identifier,
+        property_array_index: None,
+        property_value: Some(value),
+        error: None,
+    }
+}
+
 async fn send_rpm_ack(
     server_net: &mut NetworkLayer<BipTransport>,
     destination_mac: &[u8],
     invoke_id: u8,
+    list_of_results: Vec<ReadResultElement>,
 ) {
     let ack = ReadPropertyMultipleACK {
         list_of_read_access_results: vec![ReadAccessResult {
             object_identifier: ObjectIdentifier::new(ObjectType::ANALOG_INPUT, 1).unwrap(),
-            list_of_results: vec![ReadResultElement {
-                property_identifier: PropertyIdentifier::PRESENT_VALUE,
-                property_array_index: None,
-                property_value: Some(real(72.0)),
-                error: None,
-            }],
-        }],
-    };
-    let mut ack_buf = BytesMut::new();
-    ack.encode(&mut ack_buf);
-    send_complex_ack(
-        server_net,
-        destination_mac,
-        invoke_id,
-        ConfirmedServiceChoice::READ_PROPERTY_MULTIPLE,
-        ack_buf,
-    )
-    .await;
-}
-
-async fn send_identity_rpm_ack(
-    server_net: &mut NetworkLayer<BipTransport>,
-    destination_mac: &[u8],
-    invoke_id: u8,
-) {
-    let ack = ReadPropertyMultipleACK {
-        list_of_read_access_results: vec![ReadAccessResult {
-            object_identifier: ObjectIdentifier::new(ObjectType::ANALOG_INPUT, 1).unwrap(),
-            list_of_results: vec![
-                ReadResultElement {
-                    property_identifier: PropertyIdentifier::OBJECT_NAME,
-                    property_array_index: None,
-                    property_value: Some(character_string("ahu-12-001 discharge air temp")),
-                    error: None,
-                },
-                ReadResultElement {
-                    property_identifier: PropertyIdentifier::DESCRIPTION,
-                    property_array_index: None,
-                    property_value: Some(character_string("discharge-air-temp")),
-                    error: None,
-                },
-                ReadResultElement {
-                    property_identifier: PropertyIdentifier::UNITS,
-                    property_array_index: None,
-                    property_value: Some(enumerated(62)),
-                    error: None,
-                },
-                ReadResultElement {
-                    property_identifier: PropertyIdentifier::PRESENT_VALUE,
-                    property_array_index: None,
-                    property_value: Some(real(14.0)),
-                    error: None,
-                },
-            ],
+            list_of_results,
         }],
     };
     let mut ack_buf = BytesMut::new();
@@ -536,24 +511,37 @@ async fn send_complex_ack(
         .unwrap();
 }
 
-fn read_property_value(request: &ReadPropertyRequest) -> Vec<u8> {
+fn read_property_value(request: &ReadPropertyRequest, identity_fixture: bool) -> Vec<u8> {
     match (
         request.object_identifier.object_type(),
         request.property_identifier,
         request.property_array_index,
     ) {
+        (ObjectType::DEVICE, PropertyIdentifier::OBJECT_NAME, None) if identity_fixture => {
+            character_string("ahu-12-001")
+        }
         (ObjectType::DEVICE, PropertyIdentifier::OBJECT_LIST, Some(0)) => unsigned(1),
         (ObjectType::DEVICE, PropertyIdentifier::OBJECT_LIST, Some(1)) => {
             object_id(ObjectType::ANALOG_INPUT, 1)
         }
         (ObjectType::ANALOG_INPUT, PropertyIdentifier::OBJECT_NAME, None) => {
-            character_string("Supply Temp")
+            character_string(if identity_fixture {
+                "ahu-12-001 discharge air temp"
+            } else {
+                "Supply Temp"
+            })
         }
         (ObjectType::ANALOG_INPUT, PropertyIdentifier::DESCRIPTION, None) => {
-            character_string("AHU supply temperature")
+            character_string(if identity_fixture {
+                "discharge-air-temp"
+            } else {
+                "AHU supply temperature"
+            })
         }
         (ObjectType::ANALOG_INPUT, PropertyIdentifier::UNITS, None) => enumerated(62),
-        (ObjectType::ANALOG_INPUT, PropertyIdentifier::PRESENT_VALUE, None) => real(72.0),
+        (ObjectType::ANALOG_INPUT, PropertyIdentifier::PRESENT_VALUE, None) => {
+            real(if identity_fixture { 14.0 } else { 72.0 })
+        }
         other => panic!("unexpected read-property request: {other:?}"),
     }
 }

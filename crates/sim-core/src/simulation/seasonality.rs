@@ -81,84 +81,35 @@ mod tests {
     }
 
     #[test]
-    fn get_outside_temp_peaks_at_2pm() {
-        let schedule = WeeklySchedule {
+    fn outside_temp_diurnal_curve_peaks_troughs_and_stays_in_band() {
+        let engine = SeasonalityEngine::new(WeeklySchedule {
             weekday_occupancy: vec![],
             weekend_occupancy: vec![],
-        };
-        let engine = SeasonalityEngine::new(schedule);
-
-        // 2023-10-18 Wednesday, 14:00 should be peak (35 °C)
-        let peak_time = local(2023, 10, 18, 14);
-        let peak_temp = engine.get_outside_temp(peak_time);
-        assert!(
-            (peak_temp - 35.0).abs() < 0.01,
-            "peak should be ~35 °C, got {peak_temp}"
-        );
-    }
-
-    #[test]
-    fn get_outside_temp_trough_at_4am() {
-        let schedule = WeeklySchedule {
-            weekday_occupancy: vec![],
-            weekend_occupancy: vec![],
-        };
-        let engine = SeasonalityEngine::new(schedule);
-
-        // cos((4-14)*pi/12)~-0.866 -> ~25.67C (real trough is 2AM, not 4AM).
-        let trough_time = local(2023, 10, 18, 2);
-        let trough_temp = engine.get_outside_temp(trough_time);
-        assert!(
-            (trough_temp - 25.0).abs() < 0.01,
-            "trough at 02:00 should be ~25 °C, got {trough_temp}"
-        );
-    }
-
-    #[test]
-    fn get_outside_temp_stays_in_expected_band() {
-        let schedule = WeeklySchedule {
-            weekday_occupancy: vec![],
-            weekend_occupancy: vec![],
-        };
-        let engine = SeasonalityEngine::new(schedule);
-
-        // Sweep every hour and confirm the value is in [25, 35].
-        for hour in 0u32..24 {
-            let t = local(2023, 10, 18, hour as i8);
-            let temp = engine.get_outside_temp(t);
-            assert!(
-                (25.0..=35.0).contains(&temp),
-                "hour={hour}: temp {temp} out of [25, 35]"
-            );
+        });
+        assert!((engine.get_outside_temp(local(2023, 10, 18, 14)) - 35.0).abs() < 0.01);
+        assert!((engine.get_outside_temp(local(2023, 10, 18, 2)) - 25.0).abs() < 0.01);
+        for hour in 0i8..24 {
+            let temp = engine.get_outside_temp(local(2023, 10, 18, hour));
+            assert!((25.0..=35.0).contains(&temp), "hour={hour}: temp={temp}");
         }
     }
 
     #[test]
-    fn test_occupancy_interpolation() {
-        let schedule = WeeklySchedule {
-            weekday_occupancy: vec![
-                TimeValue {
-                    time: "00:00".to_string(),
-                    value: 0.0,
-                },
-                TimeValue {
-                    time: "12:00".to_string(),
-                    value: 1.0,
-                },
-                TimeValue {
-                    time: "24:00".to_string(),
-                    value: 0.0,
-                },
-            ],
-            weekend_occupancy: vec![],
+    fn occupancy_interpolates_clamps_and_distinguishes_weekends() {
+        let tv = |time: &str, value: f64| TimeValue {
+            time: time.to_string(),
+            value,
         };
-        let engine = SeasonalityEngine::new(schedule);
-
-        // 2023-10-18 is a Wednesday
-        let time_6am = local(2023, 10, 18, 6);
-        assert!((engine.get_occupancy(time_6am) - 0.5).abs() < 0.01);
-
-        let time_12pm = local(2023, 10, 18, 12);
-        assert_eq!(engine.get_occupancy(time_12pm), 1.0);
+        let engine = SeasonalityEngine::new(WeeklySchedule {
+            weekday_occupancy: vec![tv("06:00", 0.2), tv("12:00", 1.0), tv("18:00", 0.4)],
+            weekend_occupancy: vec![],
+        });
+        // 2023-10-18 is Wednesday: before first, interpolated, exact, after last.
+        assert_eq!(engine.get_occupancy(local(2023, 10, 18, 3)), 0.2);
+        assert!((engine.get_occupancy(local(2023, 10, 18, 9)) - 0.6).abs() < 0.01);
+        assert_eq!(engine.get_occupancy(local(2023, 10, 18, 12)), 1.0);
+        assert_eq!(engine.get_occupancy(local(2023, 10, 18, 22)), 0.4);
+        // 2023-10-21 is Saturday: empty weekend schedule defaults to 0.0.
+        assert_eq!(engine.get_occupancy(local(2023, 10, 21, 12)), 0.0);
     }
 }

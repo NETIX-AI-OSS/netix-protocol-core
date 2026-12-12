@@ -108,7 +108,16 @@ async fn secured_simulator_browses_over_basic256sha256_endpoint() {
     let serve = tokio::spawn(async move {
         let _ = adapter.serve(ctx).await;
     });
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("secured OPC UA simulator did not start listening");
 
     let client = opcua::client::ClientBuilder::new()
         .application_name("NETIX Republisher")

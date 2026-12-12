@@ -246,71 +246,7 @@ mod tests {
     }
 
     #[test]
-    fn device_object_name_returns_device_name() {
-        let (sim, registry) = make_simulation_and_registry(vec![pt(
-            "sat",
-            "analog_input",
-            None,
-            ProfileSpec::Constant { value: 20.0 },
-        )]);
-        let device = &registry[0];
-        let read = PropertyRead {
-            object_identifier: ObjectIdentifier::new(ObjectType::Device, device.device_id),
-            property_identifier: PropertyIdentifier::ObjectName,
-            property_array_index: None,
-        };
-        let result = resolve_property_read(&read, &registry, &sim);
-        assert!(
-            matches!(result, Some(PropertyValue::CharacterString(ref s)) if s.starts_with("DEV"))
-        );
-    }
-
-    #[test]
-    fn device_vendor_and_max_apdu_and_segmentation() {
-        let (sim, registry) = make_simulation_and_registry(vec![pt(
-            "sat",
-            "analog_input",
-            None,
-            ProfileSpec::Constant { value: 20.0 },
-        )]);
-        let device = &registry[0];
-        let mk = |prop| PropertyRead {
-            object_identifier: ObjectIdentifier::new(ObjectType::Device, device.device_id),
-            property_identifier: prop,
-            property_array_index: None,
-        };
-        assert_eq!(
-            resolve_property_read(&mk(PropertyIdentifier::VendorIdentifier), &registry, &sim),
-            Some(PropertyValue::Unsigned(VENDOR_ID as u64))
-        );
-        assert_eq!(
-            resolve_property_read(&mk(PropertyIdentifier::VendorName), &registry, &sim),
-            Some(PropertyValue::CharacterString(VENDOR_NAME.into()))
-        );
-        assert_eq!(
-            resolve_property_read(&mk(PropertyIdentifier::ModelName), &registry, &sim),
-            Some(PropertyValue::CharacterString(MODEL_NAME.into()))
-        );
-        assert_eq!(
-            resolve_property_read(
-                &mk(PropertyIdentifier::MaxApduLengthAccepted),
-                &registry,
-                &sim
-            ),
-            Some(PropertyValue::Unsigned(MAX_APDU_LENGTH as u64))
-        );
-        assert_eq!(
-            resolve_property_read(
-                &mk(PropertyIdentifier::SegmentationSupported),
-                &registry,
-                &sim
-            ),
-            Some(PropertyValue::Enumerated(4))
-        );
-    }
-
-    #[test]
-    fn device_object_list_index_0_returns_count() {
+    fn device_properties_and_object_list_indexing() {
         let (sim, registry) = make_simulation_and_registry(vec![
             pt(
                 "sat",
@@ -326,119 +262,141 @@ mod tests {
             ),
         ]);
         let device = &registry[0];
-        let read = PropertyRead {
-            object_identifier: ObjectIdentifier::new(ObjectType::Device, device.device_id),
-            property_identifier: PropertyIdentifier::ObjectList,
-            property_array_index: Some(0),
+        let read = |prop, idx| {
+            resolve_property_read(
+                &PropertyRead {
+                    object_identifier: ObjectIdentifier::new(ObjectType::Device, device.device_id),
+                    property_identifier: prop,
+                    property_array_index: idx,
+                },
+                &registry,
+                &sim,
+            )
         };
+
+        assert!(matches!(
+            read(PropertyIdentifier::ObjectName, None),
+            Some(PropertyValue::CharacterString(ref s)) if s.starts_with("DEV")
+        ));
         assert_eq!(
-            resolve_property_read(&read, &registry, &sim),
+            read(PropertyIdentifier::VendorIdentifier, None),
+            Some(PropertyValue::Unsigned(VENDOR_ID as u64))
+        );
+        assert_eq!(
+            read(PropertyIdentifier::VendorName, None),
+            Some(PropertyValue::CharacterString(VENDOR_NAME.into()))
+        );
+        assert_eq!(
+            read(PropertyIdentifier::ModelName, None),
+            Some(PropertyValue::CharacterString(MODEL_NAME.into()))
+        );
+        assert_eq!(
+            read(PropertyIdentifier::MaxApduLengthAccepted, None),
+            Some(PropertyValue::Unsigned(MAX_APDU_LENGTH as u64))
+        );
+        assert_eq!(
+            read(PropertyIdentifier::SegmentationSupported, None),
+            Some(PropertyValue::Enumerated(4))
+        );
+        assert_eq!(
+            read(PropertyIdentifier::ObjectIdentifier, None),
+            Some(PropertyValue::ObjectIdentifier(ObjectIdentifier::new(
+                ObjectType::Device,
+                device.device_id
+            )))
+        );
+        // ObjectList: index 0 = count, 1..=len = object ids, out-of-range or None = None.
+        assert_eq!(
+            read(PropertyIdentifier::ObjectList, Some(0)),
             Some(PropertyValue::Unsigned(2))
         );
+        assert_eq!(
+            read(PropertyIdentifier::ObjectList, Some(1)),
+            Some(PropertyValue::ObjectIdentifier(ObjectIdentifier::new(
+                ObjectType::AnalogInput,
+                1
+            )))
+        );
+        assert_eq!(read(PropertyIdentifier::ObjectList, Some(3)), None);
+        assert_eq!(read(PropertyIdentifier::ObjectList, None), None);
+        assert_eq!(read(PropertyIdentifier::Units, None), None);
     }
 
     #[test]
-    fn point_present_value_real_and_units_and_object_type() {
-        let (sim, registry) = make_simulation_and_registry(vec![pt(
-            "temp",
-            "analog_input",
-            Some("degrees_celsius"),
-            ProfileSpec::Constant { value: 42.0 },
-        )]);
+    fn point_properties_and_unknown_lookups() {
+        let (sim, registry) = make_simulation_and_registry(vec![
+            pt(
+                "temp",
+                "analog_input",
+                Some("degrees_celsius"),
+                ProfileSpec::Constant { value: 42.0 },
+            ),
+            pt(
+                "mode",
+                "multi_state_value",
+                None,
+                ProfileSpec::ConstantState { value: 3 },
+            ),
+            pt(
+                "run",
+                "binary_input",
+                None,
+                ProfileSpec::ConstantBool { value: true },
+            ),
+        ]);
         let device = &registry[0];
-        let point = device.find_point(ObjectType::AnalogInput, 1).unwrap();
-        assert!(matches!(
-            read_point_property(
-                &sim,
-                device.device_id,
-                &device.name,
-                point,
-                PropertyIdentifier::PresentValue
-            ),
-            Some(PropertyValue::Real(_))
-        ));
+        let analog = device.find_point(ObjectType::AnalogInput, 1).unwrap();
+        let read_pt =
+            |point, prop| read_point_property(&sim, device.device_id, &device.name, point, prop);
+
         assert_eq!(
-            read_point_property(
-                &sim,
-                device.device_id,
-                &device.name,
-                point,
-                PropertyIdentifier::Units
-            ),
+            read_pt(analog, PropertyIdentifier::PresentValue),
+            Some(PropertyValue::Real(42.0))
+        );
+        assert_eq!(
+            read_pt(analog, PropertyIdentifier::Units),
             Some(PropertyValue::Enumerated(62))
         );
-        // AnalogInput raw value = 0
         assert_eq!(
-            read_point_property(
-                &sim,
-                device.device_id,
-                &device.name,
-                point,
-                PropertyIdentifier::ObjectType
-            ),
+            read_pt(analog, PropertyIdentifier::ObjectType),
             Some(PropertyValue::Enumerated(0))
         );
-    }
-
-    #[test]
-    fn point_present_value_unsigned_for_multi_state() {
-        let (sim, registry) = make_simulation_and_registry(vec![pt(
-            "mode",
-            "multi_state_value",
-            None,
-            ProfileSpec::ConstantState { value: 3 },
-        )]);
-        let device = &registry[0];
-        let point = device.find_point(ObjectType::MultiStateValue, 1).unwrap();
-        assert!(matches!(
-            read_point_property(
-                &sim,
-                device.device_id,
-                &device.name,
-                point,
-                PropertyIdentifier::PresentValue
-            ),
-            Some(PropertyValue::Unsigned(_))
-        ));
-    }
-
-    #[test]
-    fn point_present_value_enumerated_for_binary() {
-        // BinaryPV serves as Enumerated 0/1, not Boolean, so it's numeric.
-        let (sim, registry) = make_simulation_and_registry(vec![pt(
-            "run",
-            "binary_input",
-            None,
-            ProfileSpec::ConstantBool { value: true },
-        )]);
-        let device = &registry[0];
-        let point = device.find_point(ObjectType::BinaryInput, 1).unwrap();
         assert_eq!(
-            read_point_property(
-                &sim,
-                device.device_id,
-                &device.name,
-                point,
-                PropertyIdentifier::PresentValue
-            ),
+            read_pt(analog, PropertyIdentifier::ObjectIdentifier),
+            Some(PropertyValue::ObjectIdentifier(ObjectIdentifier::new(
+                ObjectType::AnalogInput,
+                1
+            )))
+        );
+        assert_eq!(
+            read_pt(analog, PropertyIdentifier::Description),
+            Some(PropertyValue::CharacterString("temp".into()))
+        );
+        assert!(matches!(
+            read_pt(analog, PropertyIdentifier::ObjectName),
+            Some(PropertyValue::CharacterString(ref s)) if s.contains("temp")
+        ));
+        assert_eq!(read_pt(analog, PropertyIdentifier::VendorName), None);
+
+        let multi = device.find_point(ObjectType::MultiStateValue, 1).unwrap();
+        assert_eq!(
+            read_pt(multi, PropertyIdentifier::PresentValue),
+            Some(PropertyValue::Unsigned(3))
+        );
+
+        // BinaryPV serves as Enumerated 0/1, not Boolean.
+        let binary = device.find_point(ObjectType::BinaryInput, 1).unwrap();
+        assert_eq!(
+            read_pt(binary, PropertyIdentifier::PresentValue),
             Some(PropertyValue::Enumerated(1))
         );
-    }
 
-    #[test]
-    fn resolve_returns_none_for_unknown_device_id() {
-        let (sim, registry) = make_simulation_and_registry(vec![pt(
-            "sat",
-            "analog_input",
-            None,
-            ProfileSpec::Constant { value: 20.0 },
-        )]);
-        let read = PropertyRead {
+        let unknown_dev = PropertyRead {
             object_identifier: ObjectIdentifier::new(ObjectType::Device, 99999),
             property_identifier: PropertyIdentifier::ObjectName,
             property_array_index: None,
         };
-        assert!(resolve_property_read(&read, &registry, &sim).is_none());
+        assert!(resolve_property_read(&unknown_dev, &registry, &sim).is_none());
     }
 }
 
