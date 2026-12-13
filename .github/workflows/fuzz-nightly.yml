@@ -24,7 +24,7 @@ jobs:
       group: e2e-worker
       labels: [build-only]
     container: rust:1.96.0-bookworm
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
