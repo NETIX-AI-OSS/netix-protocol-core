@@ -80,8 +80,16 @@ async fn republisher_browses_and_reads_simulator_over_opcua() {
     let serve = tokio::spawn(async move {
         let _ = adapter.serve(ctx).await;
     });
-    // Sim seeds value cache once/sec; allow bind + first refresh to land.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("OPC UA simulator did not start listening");
 
     let mut conn = Addressing::new();
     conn.insert(

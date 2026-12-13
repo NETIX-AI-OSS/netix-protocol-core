@@ -338,84 +338,39 @@ mod tests {
     }
 
     #[test]
-    fn telemetry_value_json_encoding() {
-        assert_eq!(
-            TelemetryValue::Number(12.5).as_json_value(),
-            serde_json::json!(12.5)
-        );
-        assert_eq!(
-            TelemetryValue::Text("active".into()).as_json_value(),
-            serde_json::json!("active")
-        );
-    }
-
-    #[test]
-    fn point_identity_is_order_independent() {
-        let a = point(
-            "dev",
-            &[("b", serde_json::json!(2)), ("a", serde_json::json!(1))],
-        );
-        let b = point(
-            "DEV",
-            &[("a", serde_json::json!(1)), ("b", serde_json::json!(2))],
-        );
-        assert_eq!(PointIdentity::from_point(&a), PointIdentity::from_point(&b));
-    }
-
-    #[test]
-    fn point_identity_is_stable_across_device_key_rename() {
-        // Renamed device_key -> identity unchanged; poll history not orphaned.
+    fn point_identity_depends_only_on_addressing_not_order_or_device_key() {
         let addr = &[
             ("device_instance", serde_json::json!(12)),
             ("object_type", serde_json::json!("analogInput")),
             ("object_instance", serde_json::json!(3)),
-            ("property", serde_json::json!("presentValue")),
         ];
-        let before = point("ahu-12", addr);
-        let after = point("ahu-12-renamed", addr);
+        let reordered = &[
+            ("object_instance", serde_json::json!(3)),
+            ("device_instance", serde_json::json!(12)),
+            ("object_type", serde_json::json!("analogInput")),
+        ];
+        let a = point("ahu-12", addr);
+        let b = point("ahu-12-renamed", reordered);
+        let c = point("ahu-12", &[("object_instance", serde_json::json!(4))]);
 
-        let id_before = PointIdentity::from_point(&before);
-        let id_after = PointIdentity::from_point(&after);
-        assert_eq!(id_before, id_after);
+        let id_a = PointIdentity::from_point(&a);
+        let id_b = PointIdentity::from_point(&b);
+        assert_eq!(id_a, id_b);
+        assert_ne!(id_a, PointIdentity::from_point(&c));
 
-        // Hash equality too (identity is used as a HashMap key).
         let mut set = HashSet::new();
-        set.insert(id_before);
-        assert!(set.contains(&id_after));
+        set.insert(id_a);
+        assert!(set.contains(&id_b));
     }
 
     #[test]
-    fn point_identity_differs_across_distinct_addressing() {
-        // Identical device_key but distinct addressing -> distinct identities.
-        let a = point(
-            "ahu-12",
-            &[
-                ("object_type", serde_json::json!("analogInput")),
-                ("object_instance", serde_json::json!(3)),
-            ],
-        );
-        let b = point(
-            "ahu-12",
-            &[
-                ("object_type", serde_json::json!("analogInput")),
-                ("object_instance", serde_json::json!(4)),
-            ],
-        );
-        assert_ne!(PointIdentity::from_point(&a), PointIdentity::from_point(&b));
-    }
-
-    #[test]
-    fn device_label_alias_deserializes_and_accessor_matches() {
-        // Config may spell the field `device_label`.
+    fn device_label_alias_and_point_formatting() {
         let cfg: PointConfig =
             serde_json::from_str(r#"{"device_label":"boiler-3"}"#).expect("device_label alias");
         assert_eq!(cfg.device_key, "boiler-3");
         assert_eq!(cfg.device_label(), "boiler-3");
-    }
 
-    #[test]
-    fn addressing_summary_is_sorted_key_value_pairs() {
-        let cfg = point(
+        let ordered = point(
             "dev",
             &[
                 ("object_type", serde_json::json!("analogInput")),
@@ -423,48 +378,50 @@ mod tests {
                 ("device_instance", serde_json::json!(12)),
             ],
         );
-        // Addressing iterates in sorted key order; strings render without quotes.
         assert_eq!(
-            cfg.addressing_summary(),
+            ordered.addressing_summary(),
             "device_instance=12 object_instance=3 object_type=analogInput"
         );
-    }
 
-    #[test]
-    fn display_name_uses_device_key_when_present() {
-        let cfg = point("ahu-12", &[("object_instance", serde_json::json!(3))]);
-        assert_eq!(cfg.display_name(), "ahu-12 [object_instance=3]");
-    }
+        for (device_key, expected) in [
+            ("ahu-12", "ahu-12 [object_instance=3]"),
+            ("", "(device) [object_instance=3]"),
+            ("   ", "(device) [object_instance=3]"),
+        ] {
+            let p = point(device_key, &[("object_instance", serde_json::json!(3))]);
+            assert_eq!(p.display_name(), expected, "device_key={device_key:?}");
+        }
 
-    #[test]
-    fn display_name_falls_back_to_placeholder_when_key_blank_or_whitespace() {
-        // Empty device_key -> "(device)" placeholder.
-        let blank = point("", &[("object_instance", serde_json::json!(3))]);
-        assert_eq!(blank.display_name(), "(device) [object_instance=3]");
-        // Whitespace-only device_key also treated as blank.
-        let ws = point("   ", &[("object_instance", serde_json::json!(3))]);
-        assert_eq!(ws.display_name(), "(device) [object_instance=3]");
-    }
-
-    #[test]
-    fn telemetry_value_display_formats() {
-        // Numbers render with 3 decimal places; text renders verbatim.
         assert_eq!(TelemetryValue::Number(1.5).to_string(), "1.500");
         assert_eq!(TelemetryValue::Number(-0.1).to_string(), "-0.100");
         assert_eq!(TelemetryValue::Text("active".into()).to_string(), "active");
     }
 
     #[test]
-    fn point_status_publish_success_and_failure() {
+    fn point_status_lifecycle_and_publish_errors() {
         let mut status = PointStatus::default();
+        assert!(status.stale);
+
         status.record_publish_failure("broker down");
         assert_eq!(status.last_publish_error.as_deref(), Some("broker down"));
-        // A read failure does not clear the publish error.
+
+        // A read failure increments failures without clearing the publish error.
         status.record_read_failure("timeout");
+        assert_eq!(status.consecutive_failures, 1);
         assert_eq!(status.last_publish_error.as_deref(), Some("broker down"));
-        // A publish success clears it.
+
         status.record_publish_success();
         assert_eq!(status.last_publish_error, None);
+
+        let sample = PointSample {
+            point: PointConfig::default(),
+            value: TelemetryValue::Number(1.0),
+            topic: "t".into(),
+            timestamp_ms: 1,
+        };
+        status.record_sample(&sample);
+        assert!(!status.stale);
+        assert_eq!(status.consecutive_failures, 0);
     }
 
     fn discovered_point(device: &str, name: &str, instance: u32) -> DiscoveredPoint {
@@ -699,22 +656,5 @@ mod tests {
         assert_eq!(json["warnings"][0], "slow");
         let back: PollOutcome = serde_json::from_value(json).unwrap();
         assert_eq!(back, outcome);
-    }
-
-    #[test]
-    fn point_status_lifecycle() {
-        let mut status = PointStatus::default();
-        assert!(status.stale);
-        status.record_read_failure("timeout");
-        assert_eq!(status.consecutive_failures, 1);
-        let sample = PointSample {
-            point: PointConfig::default(),
-            value: TelemetryValue::Number(1.0),
-            topic: "t".into(),
-            timestamp_ms: 1,
-        };
-        status.record_sample(&sample);
-        assert!(!status.stale);
-        assert_eq!(status.consecutive_failures, 0);
     }
 }

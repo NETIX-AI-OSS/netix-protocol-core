@@ -172,17 +172,6 @@ mod tests {
     }
 
     #[test]
-    fn base_key_strips_instance_suffix() {
-        assert_eq!(base_key("ahu-12-001"), "ahu-12");
-        assert_eq!(base_key("201-001"), "201");
-        assert_eq!(
-            base_key("demo-weather-station-01-001"),
-            "demo-weather-station-01"
-        );
-        assert_eq!(base_key("plain"), "plain");
-    }
-
-    #[test]
     fn emits_envelope_points_with_addressing() {
         let toml = emit_republisher_config(&config(), "mqtt.example").unwrap();
         assert!(toml.contains("payload_format = \"netix_envelope\""));

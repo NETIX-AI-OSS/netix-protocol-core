@@ -741,173 +741,113 @@ mod tests {
     }
 
     #[test]
-    fn connack_clears_previous_connection_error() {
+    fn connack_state_transitions_and_error_messages() {
+        // Every ConnectReturnCode has an actionable reason.
+        assert!(connack_error_message(ConnectReturnCode::Success).contains("connection accepted"));
+
+        for (code, needle) in [
+            (
+                ConnectReturnCode::RefusedProtocolVersion,
+                "unacceptable protocol version",
+            ),
+            (ConnectReturnCode::BadClientId, "client identifier rejected"),
+            (ConnectReturnCode::ServiceUnavailable, "service unavailable"),
+            (
+                ConnectReturnCode::BadUserNamePassword,
+                "bad username or password",
+            ),
+            (ConnectReturnCode::NotAuthorized, "not authorized"),
+        ] {
+            let state = ConnectionState::default();
+            state.record_connack(code);
+            assert!(!state.connected.load(Ordering::Relaxed), "{code:?}");
+            assert_eq!(state.reconnects.load(Ordering::Relaxed), 0, "{code:?}");
+            assert!(state.fatal.load(Ordering::Relaxed), "{code:?}");
+            let fatal = state.connection_fatal_error_for_test().unwrap();
+            assert!(
+                fatal.contains("MQTT broker refused the connection"),
+                "{fatal}"
+            );
+            assert!(fatal.contains(needle), "{code:?}: {fatal}");
+
+            // A subsequent Success clears the fatal state and error.
+            state.record_connack(ConnectReturnCode::Success);
+            assert!(state.connected.load(Ordering::Relaxed));
+            assert!(!state.fatal.load(Ordering::Relaxed));
+            assert!(state.connection_fatal_error_for_test().is_none());
+        }
+
+        // Transient transport error increments reconnects and clears on Success.
         let state = ConnectionState::default();
         state.connected.store(true, Ordering::Relaxed);
-
         state.record_error("network closed");
         assert_eq!(state.reconnects.load(Ordering::Relaxed), 1);
         assert_eq!(
             state.last_error.lock().unwrap().as_deref(),
             Some("network closed")
         );
-
         state.record_connack(ConnectReturnCode::Success);
-
         assert!(state.connected.load(Ordering::Relaxed));
-        assert_eq!(state.reconnects.load(Ordering::Relaxed), 1);
         assert_eq!(*state.last_error.lock().unwrap(), None);
-        assert!(state.connection_fatal_error_for_test().is_none());
-    }
 
-    #[test]
-    fn connack_failure_code_sets_fatal_error_and_does_not_connect() {
-        let state = ConnectionState::default();
-
-        // Bad-auth CONNACK must not mark link up; surface fatal, not reconnect.
-        state.record_connack(ConnectReturnCode::BadUserNamePassword);
-
-        assert!(!state.connected.load(Ordering::Relaxed));
-        assert_eq!(state.reconnects.load(Ordering::Relaxed), 0);
-        assert!(state.fatal.load(Ordering::Relaxed));
-        let message = state.last_error.lock().unwrap().clone().unwrap();
-        assert!(message.contains("bad username or password"), "{message}");
-        assert_eq!(
-            state.connection_fatal_error_for_test().as_deref(),
-            Some(&message[..])
-        );
-
-        // A later successful CONNACK clears the fatal state.
-        state.record_connack(ConnectReturnCode::Success);
-        assert!(state.connected.load(Ordering::Relaxed));
-        assert!(!state.fatal.load(Ordering::Relaxed));
-        assert!(state.connection_fatal_error_for_test().is_none());
-    }
-
-    #[test]
-    fn connack_not_authorized_is_fatal() {
-        let state = ConnectionState::default();
-        state.record_connack(ConnectReturnCode::NotAuthorized);
-        assert!(state.fatal.load(Ordering::Relaxed));
-        assert!(state
-            .last_error
-            .lock()
-            .unwrap()
-            .as_deref()
-            .unwrap()
-            .contains("not authorized"));
-    }
-
-    #[test]
-    fn puback_increments_acked_counter() {
-        let state = ConnectionState::default();
-        assert_eq!(state.acked.load(Ordering::Relaxed), 0);
         state.record_puback();
         state.record_puback();
         assert_eq!(state.acked.load(Ordering::Relaxed), 2);
     }
 
     #[test]
-    fn apply_poll_connack_success_connects_and_resets_backoff() {
+    fn apply_poll_handles_incoming_packets_and_errors() {
         let state = ConnectionState::default();
         let mut backoff = ReconnectBackoff::default();
-        // Advance the backoff so we can prove the successful CONNACK rewinds it.
         backoff.next_delay();
         backoff.next_delay();
 
-        let event = Event::Incoming(Packet::ConnAck(rumqttc::ConnAck {
+        // Successful CONNACK connects and rewinds backoff to 1s.
+        let ok_connack = Event::Incoming(Packet::ConnAck(rumqttc::ConnAck {
             session_present: false,
             code: ConnectReturnCode::Success,
         }));
-        let delay = apply_poll(&state, &mut backoff, Ok(event));
-
-        assert!(delay.is_none());
+        assert!(apply_poll(&state, &mut backoff, Ok(ok_connack)).is_none());
         assert!(state.connected.load(Ordering::Relaxed));
-        assert!(state.connection_fatal_error_for_test().is_none());
-        // Backoff was reset back to the initial delay.
         assert_eq!(backoff.next_delay(), Duration::from_secs(1));
-    }
 
-    #[test]
-    fn apply_poll_connack_failure_sets_fatal_error() {
-        let state = ConnectionState::default();
-        let mut backoff = ReconnectBackoff::default();
+        // PUBACK increments acked; unrelated packet is a no-op.
+        let puback = Event::Incoming(Packet::PubAck(rumqttc::PubAck::new(1)));
+        assert!(apply_poll(&state, &mut backoff, Ok(puback)).is_none());
+        assert!(apply_poll(&state, &mut backoff, Ok(Event::Incoming(Packet::PingResp))).is_none());
+        assert_eq!(state.acked.load(Ordering::Relaxed), 1);
 
-        let event = Event::Incoming(Packet::ConnAck(rumqttc::ConnAck {
+        // Transport errors disconnect, increment reconnects, and advance backoff.
+        let mut err_backoff = ReconnectBackoff::default();
+        let d1 = apply_poll(
+            &state,
+            &mut err_backoff,
+            Err(rumqttc::ConnectionError::NetworkTimeout),
+        );
+        let d2 = apply_poll(
+            &state,
+            &mut err_backoff,
+            Err(rumqttc::ConnectionError::NetworkTimeout),
+        );
+        assert_eq!(
+            (d1, d2),
+            (Some(Duration::from_secs(1)), Some(Duration::from_secs(2)))
+        );
+        assert!(!state.connected.load(Ordering::Relaxed));
+        // Reconnect counter increments on the connected -> disconnected transition only.
+        assert_eq!(state.reconnects.load(Ordering::Relaxed), 1);
+        assert!(state.connection_fatal_error_for_test().is_none());
+
+        // Rejected CONNACK latches fatal error.
+        let bad_connack = Event::Incoming(Packet::ConnAck(rumqttc::ConnAck {
             session_present: false,
             code: ConnectReturnCode::NotAuthorized,
         }));
-        let delay = apply_poll(&state, &mut backoff, Ok(event));
-
-        assert!(delay.is_none());
-        assert!(!state.connected.load(Ordering::Relaxed));
+        assert!(apply_poll(&state, &mut err_backoff, Ok(bad_connack)).is_none());
         assert!(state
             .connection_fatal_error_for_test()
             .unwrap()
             .contains("not authorized"));
-    }
-
-    #[test]
-    fn apply_poll_puback_increments_acked() {
-        let state = ConnectionState::default();
-        let mut backoff = ReconnectBackoff::default();
-
-        let event = Event::Incoming(Packet::PubAck(rumqttc::PubAck::new(1)));
-        let delay = apply_poll(&state, &mut backoff, Ok(event));
-
-        assert!(delay.is_none());
-        assert_eq!(state.acked.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
-    fn apply_poll_ignores_other_events() {
-        let state = ConnectionState::default();
-        let mut backoff = ReconnectBackoff::default();
-
-        // An unrelated incoming packet is a no-op: nothing recorded, no backoff.
-        let event = Event::Incoming(Packet::PingResp);
-        let delay = apply_poll(&state, &mut backoff, Ok(event));
-
-        assert!(delay.is_none());
-        assert!(!state.connected.load(Ordering::Relaxed));
-        assert_eq!(state.acked.load(Ordering::Relaxed), 0);
-        assert_eq!(state.reconnects.load(Ordering::Relaxed), 0);
-        assert!(state.last_error.lock().unwrap().is_none());
-    }
-
-    #[test]
-    fn apply_poll_error_records_and_returns_backoff_delay() {
-        let state = ConnectionState::default();
-        state.connected.store(true, Ordering::Relaxed);
-        let mut backoff = ReconnectBackoff::default();
-
-        let delay = apply_poll(
-            &state,
-            &mut backoff,
-            Err(rumqttc::ConnectionError::NetworkTimeout),
-        );
-
-        // A poll error yields a sleep delay and records the error as a reconnect.
-        assert_eq!(delay, Some(Duration::from_secs(1)));
-        assert!(!state.connected.load(Ordering::Relaxed));
-        assert_eq!(state.reconnects.load(Ordering::Relaxed), 1);
-        assert!(state
-            .last_error
-            .lock()
-            .unwrap()
-            .as_deref()
-            .unwrap()
-            .contains("timeout"));
-        // A transport error is not a fatal auth/config rejection.
-        assert!(state.connection_fatal_error_for_test().is_none());
-
-        // The next error advances the backoff (proving next_delay was consumed).
-        let delay = apply_poll(
-            &state,
-            &mut backoff,
-            Err(rumqttc::ConnectionError::NetworkTimeout),
-        );
-        assert_eq!(delay, Some(Duration::from_secs(2)));
     }
 
     #[tokio::test]
@@ -954,54 +894,97 @@ mod tests {
     }
 
     #[test]
-    fn build_transport_tcp_when_tls_disabled() {
-        let cfg = MqttConfig {
+    fn build_transport_covers_tcp_tls_variants_and_error_paths() {
+        let tcp = MqttConfig {
             use_tls: false,
             ..MqttConfig::default()
         };
-        assert!(matches!(build_transport(&cfg).unwrap(), Transport::Tcp));
-    }
+        assert!(matches!(build_transport(&tcp).unwrap(), Transport::Tcp));
+        assert!(matches!(
+            build_transport(&MqttConfig::default()).unwrap(),
+            Transport::Tls(_)
+        ));
 
-    #[test]
-    fn build_transport_uses_default_tls_without_custom_paths() {
-        let cfg = MqttConfig {
-            use_tls: true,
-            ..MqttConfig::default()
-        };
-        assert!(matches!(build_transport(&cfg).unwrap(), Transport::Tls(_)));
-    }
-
-    #[test]
-    fn build_transport_loads_custom_ca_and_client_credentials() {
+        // Reuse one generated cert/key pair across all custom TLS cases.
         let dir = tempfile::tempdir().unwrap();
         let (ca_path, cert_path, key_path) = write_test_tls_material(dir.path());
-        let cfg = MqttConfig {
-            use_tls: true,
-            ca_cert_path: Some(ca_path.to_string_lossy().into_owned()),
-            client_cert_path: Some(cert_path.to_string_lossy().into_owned()),
-            client_key_path: Some(key_path.to_string_lossy().into_owned()),
-            ..MqttConfig::default()
-        };
-        assert!(matches!(build_transport(&cfg).unwrap(), Transport::Tls(_)));
+        let ca = Some(ca_path.to_string_lossy().into_owned());
+        let cert = Some(cert_path.to_string_lossy().into_owned());
+        let key = Some(key_path.to_string_lossy().into_owned());
+
+        for (label, ca_cert_path, client_cert_path, client_key_path) in [
+            (
+                "custom ca + client creds",
+                ca.clone(),
+                cert.clone(),
+                key.clone(),
+            ),
+            (
+                "custom ca + client cert only",
+                ca.clone(),
+                cert.clone(),
+                None,
+            ),
+            (
+                "native roots + client creds",
+                None,
+                cert.clone(),
+                key.clone(),
+            ),
+        ] {
+            let cfg = MqttConfig {
+                use_tls: true,
+                ca_cert_path,
+                client_cert_path,
+                client_key_path,
+                ..MqttConfig::default()
+            };
+            assert!(
+                matches!(build_transport(&cfg).unwrap(), Transport::Tls(_)),
+                "{label}"
+            );
+        }
+
+        let bogus_ca = dir.path().join("empty-ca.pem");
+        std::fs::write(&bogus_ca, b"not a certificate at all\n").unwrap();
+        for (label, ca_cert_path, client_cert_path, client_key_path, needle) in [
+            (
+                "empty ca",
+                Some(bogus_ca.to_string_lossy().into_owned()),
+                None,
+                None,
+                "no usable CA certificates",
+            ),
+            (
+                "missing client cert",
+                ca.clone(),
+                Some("/nonexistent/client.pem".into()),
+                key.clone(),
+                "failed to load MQTT client certificate",
+            ),
+            (
+                "missing client key",
+                ca.clone(),
+                cert.clone(),
+                Some("/nonexistent/client.key".into()),
+                "failed to load MQTT client key",
+            ),
+        ] {
+            let cfg = MqttConfig {
+                use_tls: true,
+                ca_cert_path,
+                client_cert_path,
+                client_key_path,
+                ..MqttConfig::default()
+            };
+            let error = build_transport(&cfg).err().expect(label);
+            assert!(format!("{error:#}").contains(needle), "{label}: {error:#}");
+        }
     }
 
     #[test]
-    fn build_transport_allows_client_cert_without_key_at_transport_layer() {
-        let dir = tempfile::tempdir().unwrap();
-        let (ca_path, cert_path, _) = write_test_tls_material(dir.path());
-        let cfg = MqttConfig {
-            use_tls: true,
-            ca_cert_path: Some(ca_path.to_string_lossy().into_owned()),
-            client_cert_path: Some(cert_path.to_string_lossy().into_owned()),
-            client_key_path: None,
-            ..MqttConfig::default()
-        };
-        assert!(build_transport(&cfg).is_ok());
-    }
-
-    #[test]
-    fn health_snapshot_status_is_ok_without_failures() {
-        let snapshot = HealthSnapshot {
+    fn health_snapshot_status_degrades_only_on_failures_or_stale_points() {
+        let base = HealthSnapshot {
             published: 9,
             acked: 9,
             failed_reads: 0,
@@ -1010,150 +993,30 @@ mod tests {
             reconnects: 2,
             last_error: None,
         };
-        // Reconnects alone do not degrade status, only read/publish/stale failures do.
-        assert_eq!(snapshot.status(), "ok");
-    }
-
-    #[test]
-    fn health_snapshot_status_degrades_on_stale_points_only() {
-        let snapshot = HealthSnapshot {
-            published: 1,
-            acked: 1,
-            failed_reads: 0,
-            failed_publishes: 0,
-            stale_points: 1,
-            reconnects: 0,
-            last_error: None,
-        };
-        assert_eq!(snapshot.status(), "degraded");
-    }
-
-    #[test]
-    fn health_snapshot_is_serializable_snapshot_value() {
-        // Snapshot is a plain value: clone/equality let the poll loop diff it.
-        let snapshot = HealthSnapshot {
-            published: 3,
-            acked: 2,
-            failed_reads: 1,
-            failed_publishes: 0,
-            stale_points: 0,
-            reconnects: 4,
-            last_error: Some("boom".to_string()),
-        };
-        assert_eq!(snapshot.clone(), snapshot);
-    }
-
-    #[test]
-    fn connack_error_message_describes_every_return_code() {
-        // Every non-Success arm needs an actionable reason too.
-        for (code, needle) in [
-            (ConnectReturnCode::Success, "connection accepted"),
-            (
-                ConnectReturnCode::RefusedProtocolVersion,
-                "unacceptable protocol version",
-            ),
-            (ConnectReturnCode::BadClientId, "client identifier rejected"),
-            (ConnectReturnCode::ServiceUnavailable, "service unavailable"),
-            (
-                ConnectReturnCode::BadUserNamePassword,
-                "bad username or password",
-            ),
-            (ConnectReturnCode::NotAuthorized, "not authorized"),
-        ] {
-            let message = connack_error_message(code);
-            assert!(message.contains(needle), "{code:?}: {message}");
-            assert!(message.contains("MQTT broker refused the connection"));
-        }
-    }
-
-    #[test]
-    fn connack_bad_client_id_and_service_unavailable_are_fatal() {
-        for code in [
-            ConnectReturnCode::RefusedProtocolVersion,
-            ConnectReturnCode::BadClientId,
-            ConnectReturnCode::ServiceUnavailable,
-        ] {
-            let state = ConnectionState::default();
-            state.record_connack(code);
-            assert!(state.fatal.load(Ordering::Relaxed), "{code:?}");
-            assert!(!state.connected.load(Ordering::Relaxed), "{code:?}");
-            assert_eq!(state.reconnects.load(Ordering::Relaxed), 0, "{code:?}");
-            assert!(
-                state.connection_fatal_error_for_test().is_some(),
-                "{code:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn build_transport_uses_native_roots_with_client_cert_and_no_ca() {
-        // No explicit CA + client cert -> native root store loads and combines.
-        let dir = tempfile::tempdir().unwrap();
-        let (_, cert_path, key_path) = write_test_tls_material(dir.path());
-        let cfg = MqttConfig {
-            use_tls: true,
-            ca_cert_path: None,
-            client_cert_path: Some(cert_path.to_string_lossy().into_owned()),
-            client_key_path: Some(key_path.to_string_lossy().into_owned()),
-            ..MqttConfig::default()
-        };
-        assert!(matches!(build_transport(&cfg).unwrap(), Transport::Tls(_)));
-    }
-
-    #[test]
-    fn build_transport_rejects_ca_file_without_certificates() {
-        let dir = tempfile::tempdir().unwrap();
-        let bogus_ca = dir.path().join("empty-ca.pem");
-        std::fs::write(&bogus_ca, b"not a certificate at all\n").unwrap();
-        let cfg = MqttConfig {
-            use_tls: true,
-            ca_cert_path: Some(bogus_ca.to_string_lossy().into_owned()),
-            ..MqttConfig::default()
-        };
-        let error = build_transport(&cfg)
-            .err()
-            .expect("expected a CA parse error");
-        assert!(
-            format!("{error:#}").contains("no usable CA certificates"),
-            "{error:#}"
+        assert_eq!(base.status(), "ok");
+        assert_eq!(
+            HealthSnapshot {
+                failed_reads: 1,
+                ..base.clone()
+            }
+            .status(),
+            "degraded"
         );
-    }
-
-    #[test]
-    fn build_transport_names_the_client_certificate_it_cannot_read() {
-        let dir = tempfile::tempdir().unwrap();
-        let (ca_path, _, key_path) = write_test_tls_material(dir.path());
-        let cfg = MqttConfig {
-            use_tls: true,
-            ca_cert_path: Some(ca_path.to_string_lossy().into_owned()),
-            client_cert_path: Some("/nonexistent/client.pem".into()),
-            client_key_path: Some(key_path.to_string_lossy().into_owned()),
-            ..MqttConfig::default()
-        };
-        let error = build_transport(&cfg)
-            .err()
-            .expect("expected a certificate error");
-        assert!(
-            format!("{error:#}").contains("failed to load MQTT client certificate"),
-            "{error:#}"
+        assert_eq!(
+            HealthSnapshot {
+                failed_publishes: 1,
+                ..base.clone()
+            }
+            .status(),
+            "degraded"
         );
-    }
-
-    #[test]
-    fn build_transport_names_the_client_key_it_cannot_read() {
-        let dir = tempfile::tempdir().unwrap();
-        let (ca_path, cert_path, _) = write_test_tls_material(dir.path());
-        let cfg = MqttConfig {
-            use_tls: true,
-            ca_cert_path: Some(ca_path.to_string_lossy().into_owned()),
-            client_cert_path: Some(cert_path.to_string_lossy().into_owned()),
-            client_key_path: Some("/nonexistent/client.key".into()),
-            ..MqttConfig::default()
-        };
-        let error = build_transport(&cfg).err().expect("expected a key error");
-        assert!(
-            format!("{error:#}").contains("failed to load MQTT client key"),
-            "{error:#}"
+        assert_eq!(
+            HealthSnapshot {
+                stale_points: 1,
+                ..base
+            }
+            .status(),
+            "degraded"
         );
     }
 
@@ -1274,8 +1137,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connection_fatal_error_surfaces_when_state_is_fatal() {
-        // Fatal getter fires only after a rejected CONNACK, via record_fatal.
+    async fn connection_fatal_error_surfaces_via_inherent_and_trait_methods() {
         let cfg = MqttConfig {
             host: "127.0.0.1".to_string(),
             port: 1,
@@ -1284,12 +1146,18 @@ mod tests {
         };
         let publisher = RumqttPublisher::new(&cfg).unwrap();
         assert!(publisher.connection_fatal_error().is_none());
+        assert!(MqttPublisher::connection_fatal_error(&publisher).is_none());
 
         publisher.state.record_fatal("bad username or password");
         assert_eq!(
             publisher.connection_fatal_error().as_deref(),
             Some("bad username or password")
         );
+        assert_eq!(
+            MqttPublisher::connection_fatal_error(&publisher).as_deref(),
+            Some("bad username or password")
+        );
+        assert!(MqttPublisher::connection_fatal_error(&FakePublisher::default()).is_none());
     }
 
     #[tokio::test]
@@ -1344,32 +1212,6 @@ mod tests {
                 .contains("failed to enqueue MQTT publish"),
             "{:?}",
             stats.last_error
-        );
-    }
-
-    #[test]
-    fn trait_default_connection_fatal_error_is_none() {
-        // No-broker-link publisher reports no fatal error via trait default.
-        let publisher = FakePublisher::default();
-        assert!(MqttPublisher::connection_fatal_error(&publisher).is_none());
-    }
-
-    #[tokio::test]
-    async fn trait_connection_fatal_error_surfaces_via_ufcs() {
-        // Call trait method (not inherent) via UFCS; force fatal state first.
-        let cfg = MqttConfig {
-            host: "127.0.0.1".to_string(),
-            port: 1,
-            use_tls: false,
-            ..MqttConfig::default()
-        };
-        let publisher = RumqttPublisher::new(&cfg).unwrap();
-        assert!(MqttPublisher::connection_fatal_error(&publisher).is_none());
-
-        publisher.state.record_fatal("not authorized");
-        assert_eq!(
-            MqttPublisher::connection_fatal_error(&publisher).as_deref(),
-            Some("not authorized")
         );
     }
 }

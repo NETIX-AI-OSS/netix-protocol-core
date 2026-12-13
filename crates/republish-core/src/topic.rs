@@ -126,15 +126,17 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_abstract_subscription_prefix() {
+    fn normalize_and_sanitize_segments() {
         assert_eq!(normalize_prefix("Netix/NC-9/#"), "Netix/NC-9");
         assert_eq!(normalize_prefix("/Netix//Site/"), "Netix/Site");
+        assert_eq!(sanitize_segment("__a///b  c__"), "a_b_c");
+        assert_eq!(sanitize_segment("#+ /"), "");
     }
 
     #[test]
-    fn generates_default_topic_from_device_and_addressing() {
+    fn telemetry_and_envelope_topics() {
         let config = MqttConfig::default();
-        let p = point(
+        let implicit = point(
             "Jace Neo",
             &[
                 ("object_type", serde_json::json!("analog_input")),
@@ -142,92 +144,21 @@ mod tests {
             ],
             "",
         );
-        // BTreeMap orders keys: object_instance, object_type -> "2_analog_input"
         assert_eq!(
-            telemetry_topic(&config, &p),
+            telemetry_topic(&config, &implicit),
             "Netix/Site/Jace_Neo/2_analog_input"
         );
-    }
-
-    #[test]
-    fn explicit_tag_path_wins() {
-        let config = MqttConfig::default();
-        let p = point("dev", &[], "AHU1/Supply Temp");
-        assert_eq!(telemetry_topic(&config, &p), "Netix/Site/AHU1/Supply_Temp");
-    }
-
-    #[test]
-    fn rejects_wildcards() {
-        assert!(validate_publish_topic("Netix/Site/AHU1/temp").is_ok());
+        let explicit = point("dev", &[], "AHU1/Supply Temp");
         assert_eq!(
-            validate_publish_topic("Netix/Site/#").unwrap_err(),
-            TopicError::Wildcard
+            telemetry_topic(&config, &explicit),
+            "Netix/Site/AHU1/Supply_Temp"
         );
-        // The '+' single-level wildcard is rejected too.
-        assert_eq!(
-            validate_publish_topic("Netix/+/temp").unwrap_err(),
-            TopicError::Wildcard
-        );
-    }
 
-    #[test]
-    fn rejects_empty_and_whitespace_topics() {
-        assert_eq!(validate_publish_topic("").unwrap_err(), TopicError::Empty);
-        assert_eq!(
-            validate_publish_topic("   \t ").unwrap_err(),
-            TopicError::Empty
-        );
-    }
-
-    #[test]
-    fn topic_error_display_messages() {
-        assert_eq!(
-            TopicError::Empty.to_string(),
-            "MQTT publish topic cannot be empty"
-        );
-        assert_eq!(
-            TopicError::Wildcard.to_string(),
-            "MQTT publish topic cannot contain # or +"
-        );
-    }
-
-    #[test]
-    fn default_tag_path_falls_back_to_literal_device_when_key_blank() {
-        // Blank device_key and no addressing -> literal "device" segment.
-        let p = point("   ", &[], "");
-        assert_eq!(default_tag_path(&p), "device");
-    }
-
-    #[test]
-    fn default_tag_path_uses_device_alone_when_no_addressing() {
-        // Device present but no addressing values -> just the sanitised device.
-        let p = point("Boiler Room", &[], "");
-        assert_eq!(default_tag_path(&p), "Boiler_Room");
-    }
-
-    #[test]
-    fn default_tag_path_skips_null_and_empty_addressing_values() {
-        // json_scalar(Null) yields "" which is filtered out, leaving addr empty.
-        let p = point("dev", &[("property", serde_json::Value::Null)], "");
-        assert_eq!(default_tag_path(&p), "dev");
-    }
-
-    #[test]
-    fn sanitize_segment_collapses_runs_of_underscores() {
-        // Repeated illegal chars collapse to one underscore, ends trimmed.
-        assert_eq!(sanitize_segment("__a///b  c__"), "a_b_c");
-        assert_eq!(sanitize_segment("#+ /"), "");
-    }
-
-    #[test]
-    fn device_envelope_topic_preserves_leading_slash() {
-        let config = MqttConfig::default();
         // Default prefix keeps its leading slash so it matches `/Netix/Sim/Device/#`.
         assert_eq!(
             device_envelope_topic(&config, "ahu-12"),
             "/Netix/Sim/Device/ahu-12/telemetry"
         );
-        // The id segment is sanitised; a trailing prefix slash is trimmed.
         let trailing = MqttConfig {
             device_topic_prefix: "/Netix/Sim/Device/".to_string(),
             ..MqttConfig::default()
@@ -235,6 +166,44 @@ mod tests {
         assert_eq!(
             device_envelope_topic(&trailing, "pump room/1"),
             "/Netix/Sim/Device/pump_room_1/telemetry"
+        );
+    }
+
+    #[test]
+    fn default_tag_path_fallbacks() {
+        assert_eq!(default_tag_path(&point("   ", &[], "")), "device");
+        assert_eq!(
+            default_tag_path(&point("Boiler Room", &[], "")),
+            "Boiler_Room"
+        );
+        assert_eq!(
+            default_tag_path(&point("dev", &[("property", serde_json::Value::Null)], "")),
+            "dev"
+        );
+    }
+
+    #[test]
+    fn validate_publish_topic_and_error_display() {
+        assert!(validate_publish_topic("Netix/Site/AHU1/temp").is_ok());
+        for (topic, expected) in [
+            ("", TopicError::Empty),
+            ("   \t ", TopicError::Empty),
+            ("Netix/Site/#", TopicError::Wildcard),
+            ("Netix/+/temp", TopicError::Wildcard),
+        ] {
+            assert_eq!(
+                validate_publish_topic(topic),
+                Err(expected),
+                "topic={topic:?}"
+            );
+        }
+        assert_eq!(
+            TopicError::Empty.to_string(),
+            "MQTT publish topic cannot be empty"
+        );
+        assert_eq!(
+            TopicError::Wildcard.to_string(),
+            "MQTT publish topic cannot contain # or +"
         );
     }
 }

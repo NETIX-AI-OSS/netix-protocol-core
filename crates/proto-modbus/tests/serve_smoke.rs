@@ -90,13 +90,17 @@ async fn serves_modbus_registers_and_coils_from_simulation() {
         let _ = adapter.serve(ctx).await;
     });
 
-    // Give the listener a moment to bind.
-    tokio::time::sleep(Duration::from_millis(400)).await;
-
     let socket_addr = format!("127.0.0.1:{port}").parse().unwrap();
-    let mut client = tokio_modbus::client::tcp::connect(socket_addr)
-        .await
-        .expect("connect");
+    let mut client = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(client) = tokio_modbus::client::tcp::connect(socket_addr).await {
+                break client;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("connect");
 
     // Analog point => f32 across two big-endian input registers.
     let regs = client

@@ -336,18 +336,32 @@ mod tests {
         }
     }
 
-    #[test]
-    fn effective_protocols_defaults_to_bacnet_when_empty() {
-        let cfg = sample_config();
-        let protocols = cfg.effective_protocols();
-        assert_eq!(protocols.len(), 1);
-        assert_eq!(protocols[0].id, "bacnet");
-        assert_eq!(protocols[0].port, Some(47808));
+    struct TempDirGuard(std::path::PathBuf);
+
+    impl TempDirGuard {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("simcore-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     #[test]
-    fn effective_protocols_returns_configured_list_when_present() {
+    fn effective_protocols_defaults_to_bacnet_and_preserves_explicit_list() {
         let mut cfg = sample_config();
+        let default = cfg.effective_protocols();
+        assert_eq!(default.len(), 1);
+        assert_eq!(
+            (default[0].id.as_str(), default[0].port),
+            ("bacnet", Some(47808))
+        );
+
         cfg.protocols = vec![
             ProtocolInstanceConfig {
                 id: "modbus".into(),
@@ -360,12 +374,13 @@ mod tests {
                 options: Addressing::new(),
             },
         ];
-        let protocols = cfg.effective_protocols();
-        assert_eq!(protocols.len(), 2);
-        assert_eq!(protocols[0].id, "modbus");
-        assert_eq!(protocols[0].port, Some(502));
-        assert_eq!(protocols[1].id, "opcua");
-        assert_eq!(protocols[1].port, None);
+        let explicit = cfg.effective_protocols();
+        assert_eq!(explicit.len(), 2);
+        assert_eq!(
+            (explicit[0].id.as_str(), explicit[0].port),
+            ("modbus", Some(502))
+        );
+        assert_eq!((explicit[1].id.as_str(), explicit[1].port), ("opcua", None));
     }
 
     #[test]
@@ -382,7 +397,6 @@ mod tests {
             ConfigError::UnknownTemplate("ghost".into()).to_string(),
             "unknown template: ghost"
         );
-
         assert_eq!(
             ConfigError::CountExceedsBlock {
                 template: "tpl_a".into(),
@@ -400,136 +414,68 @@ mod tests {
     }
 
     #[test]
-    fn write_config_creates_missing_parent_dirs() {
-        let dir = std::env::temp_dir().join(format!(
-            "simcore-write-config-{}-{}",
-            std::process::id(),
-            line!()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        // Nested path w/ missing parents exercises create_dir_all's parent arm.
-        let path = dir.join("nested/deeper/config.yaml");
-        SimulatorConfig::write_config(&path, &sample_config()).unwrap();
-        assert!(path.is_file());
-        let loaded = SimulatorConfig::load_from_file(path.to_str().unwrap()).unwrap();
+    fn config_file_writers_create_parents_and_round_trip() {
+        let dir = TempDirGuard::new("writers");
+
+        let custom = dir.0.join("nested/deeper/config.yaml");
+        SimulatorConfig::write_config(&custom, &sample_config()).unwrap();
+        let loaded = SimulatorConfig::load_from_file(custom.to_str().unwrap()).unwrap();
         assert_eq!(loaded.instances[0].name_prefix, "A");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
-    #[test]
-    fn write_default_config_creates_missing_parent_dirs() {
-        let dir = std::env::temp_dir().join(format!(
-            "simcore-write-default-{}-{}",
-            std::process::id(),
-            line!()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("a/b/c/config.yaml");
-        SimulatorConfig::write_default_config(&path).unwrap();
-        assert!(path.is_file());
-        let loaded = SimulatorConfig::load_from_file(path.to_str().unwrap()).unwrap();
+        let default_path = dir.0.join("a/b/c/config.yaml");
+        SimulatorConfig::write_default_config(&default_path).unwrap();
+        let loaded = SimulatorConfig::load_from_file(default_path.to_str().unwrap()).unwrap();
         assert!(!loaded.instances.is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
+
+        let ensured = dir.0.join("x/y/config.yaml");
+        assert!(SimulatorConfig::ensure_config_file(&ensured).unwrap());
+        assert!(ensured.is_file());
+        assert!(!SimulatorConfig::ensure_config_file(&ensured).unwrap());
     }
 
     #[test]
-    fn ensure_config_file_creates_missing_parent_dirs() {
-        let dir =
-            std::env::temp_dir().join(format!("simcore-ensure-{}-{}", std::process::id(), line!()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("x/y/config.yaml");
-        assert!(SimulatorConfig::ensure_config_file(&path).unwrap());
-        assert!(path.is_file());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn expansion_assigns_unique_device_ids() {
-        let cfg = sample_config();
-        let devs = cfg.expand().unwrap();
-        assert_eq!(devs.len(), 3);
+    fn expansion_assigns_unique_device_and_object_ids() {
+        let devs = sample_config().expand().unwrap();
         let ids: Vec<u32> = devs.iter().map(|d| d.device_id).collect();
         assert_eq!(ids, vec![10100, 10101, 10102]);
-        let mut s = std::collections::HashSet::new();
-        for id in &ids {
-            assert!(s.insert(*id));
-        }
-    }
 
-    #[test]
-    fn expansion_assigns_unique_object_ids_per_type_per_device() {
-        let cfg = sample_config();
-        let devs = cfg.expand().unwrap();
         let d0 = &devs[0];
-        let mut seen = std::collections::HashSet::new();
-        for p in &d0.points {
-            assert!(seen.insert((p.object_type.clone(), p.instance)));
-        }
-        // Two analog_input points => instances 1, 2
         let ai: Vec<u32> = d0
             .points
             .iter()
             .filter(|p| p.object_type == "analog_input")
             .map(|p| p.instance)
             .collect();
-        assert_eq!(ai, vec![1, 2]);
-        // One binary_input => instance 1
         let bi: Vec<u32> = d0
             .points
             .iter()
             .filter(|p| p.object_type == "binary_input")
             .map(|p| p.instance)
             .collect();
+        assert_eq!(ai, vec![1, 2]);
         assert_eq!(bi, vec![1]);
     }
 
     #[test]
-    fn expansion_errors_when_count_exceeds_block() {
-        let mut cfg = sample_config();
-        cfg.instances[0].count = 101;
+    fn expansion_rejects_block_overflow_and_unknown_template() {
+        let mut overflow = sample_config();
+        overflow.instances[0].count = 101;
         assert!(matches!(
-            cfg.expand(),
+            overflow.expand(),
             Err(ConfigError::CountExceedsBlock { .. })
         ));
-    }
 
-    #[test]
-    fn expansion_errors_on_unknown_template() {
-        let mut cfg = sample_config();
-        cfg.instances[0].template = "nope".into();
-        assert!(matches!(cfg.expand(), Err(ConfigError::UnknownTemplate(_))));
+        let mut missing = sample_config();
+        missing.instances[0].template = "nope".into();
+        assert!(matches!(
+            missing.expand(),
+            Err(ConfigError::UnknownTemplate(_))
+        ));
     }
 
     #[test]
     fn embedded_default_config_parses() {
         SimulatorConfig::load_default_embedded().expect("embedded default config must parse");
-    }
-
-    #[test]
-    fn write_default_config_round_trip() {
-        let dir = std::env::temp_dir().join(format!("bacnet-write-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.yaml");
-        SimulatorConfig::write_default_config(&path).unwrap();
-        let loaded = SimulatorConfig::load_from_file(path.to_str().unwrap()).unwrap();
-        assert!(!loaded.instances.is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn ensure_config_file_writes_only_when_missing() {
-        let dir =
-            std::env::temp_dir().join(format!("bacnet-sim-config-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.yaml");
-
-        assert!(SimulatorConfig::ensure_config_file(&path).unwrap());
-        assert!(path.is_file());
-        assert!(!SimulatorConfig::ensure_config_file(&path).unwrap());
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

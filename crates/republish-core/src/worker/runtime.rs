@@ -67,63 +67,40 @@ mod tests {
     use crossbeam_channel::unbounded;
 
     #[test]
-    fn run_async_reports_panics_instead_of_dying_silently() {
+    fn run_async_returns_true_on_success_and_reports_panic_payloads() {
         let (sender, receiver) = unbounded();
-        let completed = run_async(sender.clone(), async {
-            panic!("boom");
-        });
-        assert!(!completed);
-        let event = receiver.try_recv().unwrap();
-        assert!(
-            matches!(&event, WorkerEvent::Log(LogLevel::Error, message) if message.contains("boom")),
-            "got {event:?}"
-        );
-        let finished = receiver.try_recv().unwrap();
-        assert!(
-            matches!(&finished, WorkerEvent::Finished(message) if message.contains("unexpectedly")),
-            "got {finished:?}"
-        );
-    }
-
-    #[test]
-    fn run_async_returns_true_and_stays_quiet_on_success() {
-        let (sender, receiver) = unbounded();
-        let completed = run_async(sender, async {});
-        assert!(completed);
-        // A clean run emits no events.
+        assert!(run_async(sender.clone(), async {}));
         assert!(receiver.try_recv().is_err());
-    }
 
-    #[test]
-    fn panic_message_extracts_str_payload() {
-        let payload: &str = "static message";
-        assert_eq!(panic_message(&payload), "static message");
-    }
-
-    #[test]
-    fn panic_message_extracts_string_payload() {
-        let payload: String = "owned message".to_string();
-        assert_eq!(panic_message(&payload), "owned message");
-    }
-
-    #[test]
-    fn panic_message_falls_back_for_unknown_payload() {
-        // A payload that is neither &str nor String yields the generic label.
-        assert_eq!(panic_message(&42_u64), "unknown panic");
-    }
-
-    #[test]
-    fn run_async_reports_non_str_panic_payload() {
-        // Panicking with a String payload exercises panic_message's String arm.
-        let (sender, receiver) = unbounded();
-        let completed = run_async(sender, async {
+        fn panic_str() {
+            panic!("boom");
+        }
+        fn panic_string() {
             std::panic::panic_any(String::from("string boom"));
-        });
-        assert!(!completed);
-        let event = receiver.try_recv().unwrap();
-        assert!(
-            matches!(&event, WorkerEvent::Log(LogLevel::Error, message) if message.contains("string boom")),
-            "got {event:?}"
-        );
+        }
+        fn panic_unknown() {
+            std::panic::panic_any(42_u64);
+        }
+
+        let cases: [(fn(), &str); 3] = [
+            (panic_str, "boom"),
+            (panic_string, "string boom"),
+            (panic_unknown, "unknown panic"),
+        ];
+
+        for (trigger, expected) in cases {
+            let completed = run_async(sender.clone(), async move { trigger() });
+            assert!(!completed);
+            let log_event = receiver.try_recv().unwrap();
+            assert!(
+                matches!(&log_event, WorkerEvent::Log(LogLevel::Error, msg) if msg.contains(expected)),
+                "expected {expected:?}, got {log_event:?}"
+            );
+            let finished = receiver.try_recv().unwrap();
+            assert!(
+                matches!(&finished, WorkerEvent::Finished(msg) if msg.contains("unexpectedly")),
+                "got {finished:?}"
+            );
+        }
     }
 }

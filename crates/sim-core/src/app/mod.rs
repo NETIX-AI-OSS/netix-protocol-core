@@ -313,61 +313,58 @@ pub fn build_simulation(config: &SimulatorConfig) -> Result<Simulation, ConfigEr
 mod tests {
     use super::*;
 
-    fn with_env(name: &str, value: Option<&str>, f: impl FnOnce()) {
-        let previous = std::env::var(name).ok();
-        match value {
-            Some(v) => unsafe { std::env::set_var(name, v) },
-            None => unsafe { std::env::remove_var(name) },
+    fn with_env_pair(sim: Option<&str>, legacy: Option<&str>, f: impl FnOnce()) {
+        let prev_sim = std::env::var("SIM_NO_TUI").ok();
+        let prev_legacy = std::env::var("BACNET_SIM_NO_TUI").ok();
+        for (name, val) in [("SIM_NO_TUI", sim), ("BACNET_SIM_NO_TUI", legacy)] {
+            match val {
+                Some(v) => unsafe { std::env::set_var(name, v) },
+                None => unsafe { std::env::remove_var(name) },
+            }
         }
         f();
-        match previous {
-            Some(v) => unsafe { std::env::set_var(name, v) },
-            None => unsafe { std::env::remove_var(name) },
+        for (name, val) in [("SIM_NO_TUI", prev_sim), ("BACNET_SIM_NO_TUI", prev_legacy)] {
+            match val {
+                Some(v) => unsafe { std::env::set_var(name, v) },
+                None => unsafe { std::env::remove_var(name) },
+            }
         }
     }
 
     #[test]
-    fn sim_no_tui_env_triggers_headless() {
-        with_env("SIM_NO_TUI", Some("1"), || {
-            with_env("BACNET_SIM_NO_TUI", None, || {
-                assert_eq!(detect_run_mode(false), RunMode::Headless);
-            });
+    fn detect_run_mode_honors_flag_and_env_vars() {
+        // Run sequentially so process-global env mutations never race.
+        with_env_pair(None, None, || {
+            assert!(!env_no_tui());
+            assert_eq!(detect_run_mode(true), RunMode::Headless);
         });
-    }
-
-    #[test]
-    fn bacnet_sim_no_tui_alias_triggers_headless() {
-        with_env("BACNET_SIM_NO_TUI", Some("true"), || {
-            with_env("SIM_NO_TUI", None, || {
-                assert_eq!(detect_run_mode(false), RunMode::Headless);
+        for (sim, legacy, expected) in [
+            (Some("1"), None, true),
+            (Some("TRUE"), None, true),
+            (None, Some("true"), true),
+            (None, Some("1"), true),
+            (Some("0"), Some("false"), false),
+        ] {
+            with_env_pair(sim, legacy, || {
+                assert_eq!(env_no_tui(), expected, "sim={sim:?} legacy={legacy:?}");
+                if expected {
+                    assert_eq!(detect_run_mode(false), RunMode::Headless);
+                }
             });
-        });
+        }
     }
 
     #[test]
-    fn pick_config_path_prefers_working_dir() {
+    fn pick_config_path_follows_candidate_precedence() {
         let cwd = PathBuf::from("config.yaml");
         let beside_exe = PathBuf::from("/opt/netix/config.yaml");
-        // Both present -> working-directory copy wins.
-        let picked = pick_config_path(&[cwd.clone(), beside_exe.clone()], |_| true);
-        assert_eq!(picked, cwd);
-    }
+        let candidates = [cwd.clone(), beside_exe.clone()];
 
-    #[test]
-    fn pick_config_path_falls_back_to_exe_dir() {
-        let cwd = PathBuf::from("config.yaml");
-        let beside_exe = PathBuf::from("/opt/netix/config.yaml");
-        // Only the copy next to the exe exists -> it is chosen.
-        let picked = pick_config_path(&[cwd, beside_exe.clone()], |p| p == beside_exe);
-        assert_eq!(picked, beside_exe);
-    }
-
-    #[test]
-    fn pick_config_path_defaults_to_first_when_none_exist() {
-        let cwd = PathBuf::from("config.yaml");
-        let beside_exe = PathBuf::from("/opt/netix/config.yaml");
-        // Neither exists -> working dir, seeded by caller with the sample.
-        let picked = pick_config_path(&[cwd.clone(), beside_exe], |_| false);
-        assert_eq!(picked, cwd);
+        assert_eq!(pick_config_path(&candidates, |_| true), cwd);
+        assert_eq!(
+            pick_config_path(&candidates, |p| p == beside_exe),
+            beside_exe
+        );
+        assert_eq!(pick_config_path(&candidates, |_| false), cwd);
     }
 }

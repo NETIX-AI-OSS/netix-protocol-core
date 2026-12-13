@@ -201,160 +201,138 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decodes_real_value() {
-        let value = decode_scalar_value(&[0x44, 0x42, 0x90, 0x00, 0x00]).unwrap();
-        assert_eq!(value, TelemetryValue::Number(72.0));
+    fn decodes_scalar_application_values() {
+        let double_raw: f64 = 1234.5678;
+        let mut double_pkt = vec![(5u8 << 4) | 5u8, 8u8];
+        double_pkt.extend_from_slice(&double_raw.to_bits().to_be_bytes());
+
+        // ObjectIdentifier: AnalogInput (0), instance 7
+        let oid_pkt = vec![0xC4, 0x00, 0x00, 0x00, 0x07];
+
+        let cases: &[(&str, &[u8], TelemetryValue)] = &[
+            ("null", &[0x00], TelemetryValue::Text("null".into())),
+            ("bool true", &[0x11], TelemetryValue::Text("true".into())),
+            ("bool false", &[0x10], TelemetryValue::Text("false".into())),
+            ("unsigned", &[0x21, 42], TelemetryValue::Number(42.0)),
+            ("signed -1", &[0x31, 0xFF], TelemetryValue::Number(-1.0)),
+            (
+                "signed -256",
+                &[0x32, 0xFF, 0x00],
+                TelemetryValue::Number(-256.0),
+            ),
+            ("signed zero-len", &[0x30], TelemetryValue::Number(0.0)),
+            (
+                "real 72.0",
+                &[0x44, 0x42, 0x90, 0x00, 0x00],
+                TelemetryValue::Number(72.0),
+            ),
+            ("double", &double_pkt, TelemetryValue::Number(double_raw)),
+            (
+                "utf8 string",
+                &[0x73, 0x00, b'h', b'i'],
+                TelemetryValue::Text("hi".into()),
+            ),
+            (
+                "non-utf8 hex fallback",
+                &[0x73, 0x01, 0xAB, 0xCD],
+                TelemetryValue::Text("ABCD".into()),
+            ),
+            ("empty string", &[0x70], TelemetryValue::Text(String::new())),
+            ("enumerated", &[0x91, 62], TelemetryValue::Text("62".into())),
+            (
+                "object id",
+                &oid_pkt,
+                TelemetryValue::Text("analog_input,7".into()),
+            ),
+        ];
+
+        for (label, bytes, expected) in cases {
+            assert_eq!(decode_scalar_value(bytes).unwrap(), *expected, "{label}");
+        }
     }
 
     #[test]
-    fn decodes_boolean_as_text() {
-        assert_eq!(
-            decode_scalar_value(&[0x11]).unwrap(),
-            TelemetryValue::Text("true".to_string())
-        );
+    fn decode_scalar_rejects_malformed_inputs_and_formats_errors() {
+        let cases: &[(&str, &[u8], DecodeError, &str)] = &[
+            ("empty", &[], DecodeError::Empty, "empty BACnet value"),
+            (
+                "unsupported tag",
+                &[0x60],
+                DecodeError::UnsupportedTag(6),
+                "unsupported BACnet application tag 6",
+            ),
+            (
+                "unsupported length code",
+                &[0x26],
+                DecodeError::UnsupportedTag(2),
+                "unsupported BACnet application tag 2",
+            ),
+            (
+                "truncated extended len",
+                &[0x55],
+                DecodeError::Truncated,
+                "truncated BACnet value",
+            ),
+            (
+                "truncated double",
+                &[0x55, 0x08, 0, 0, 0, 0],
+                DecodeError::Truncated,
+                "truncated BACnet value",
+            ),
+            (
+                "truncated real",
+                &[0x42, 0, 0],
+                DecodeError::Truncated,
+                "truncated BACnet value",
+            ),
+            (
+                "truncated object id",
+                &[0xC2, 0, 0],
+                DecodeError::Truncated,
+                "truncated BACnet value",
+            ),
+            (
+                "invalid utf8",
+                &[0x73, 0x00, 0xFF, 0xFE],
+                DecodeError::InvalidUtf8,
+                "invalid BACnet character string",
+            ),
+        ];
+
+        for (label, bytes, expected, display) in cases {
+            let err = decode_scalar_value(bytes).unwrap_err();
+            assert_eq!(err, *expected, "{label}");
+            assert_eq!(err.to_string(), *display, "{label}");
+        }
     }
 
     #[test]
-    fn maps_named_identifiers_from_text() {
+    fn maps_named_and_numeric_object_types_and_properties() {
         assert_eq!(
             property_identifier_from_text("present value"),
             Some(PropertyIdentifier::PRESENT_VALUE)
         );
         assert_eq!(
-            object_type_from_text("analog_input"),
-            Some(ObjectType::ANALOG_INPUT)
+            property_identifier_from_text("85"),
+            Some(PropertyIdentifier::PRESENT_VALUE)
         );
-    }
-
-    // --- decode_double (tag 5) ---
-
-    #[test]
-    fn decodes_double_value() {
-        // Tag 5 (double), length 8
-        let raw: f64 = 1234.5678;
-        let bits = raw.to_bits();
-        let bytes = bits.to_be_bytes();
-        // tag=5, length_code=5 (extended, 8>4): byte0=(5<<4)|5=0x55, byte1=8.
-        let mut packet = vec![0x55u8, 0x08]; // tag=5, extended-length indicator
-        packet.push(0x08);
-        packet.extend_from_slice(&bytes);
-        // Correct: first byte 0x55 = tag 5, length_code 5 = extended; second byte = 8
-        let packet = {
-            let mut v = Vec::new();
-            v.push((5u8 << 4) | 5u8); // tag=5, length_code=5 (extended)
-            v.push(8u8); // actual length
-            v.extend_from_slice(&bytes);
-            v
-        };
-        let result = decode_scalar_value(&packet).unwrap();
-        assert_eq!(result, TelemetryValue::Number(raw));
-    }
-
-    #[test]
-    fn decodes_double_truncated_returns_error() {
-        // tag=5, extended-length=8, but only 4 payload bytes
-        let mut packet = vec![(5u8 << 4) | 5u8, 8u8];
-        packet.extend_from_slice(&[0u8; 4]);
-        assert_eq!(decode_scalar_value(&packet), Err(DecodeError::Truncated));
-    }
-
-    // --- decode_signed negative path ---
-
-    #[test]
-    fn decodes_signed_negative_value() {
-        // Tag 3 (signed), value -1 encoded as 0xFF (1 byte)
-        let packet = vec![(3u8 << 4) | 1u8, 0xFFu8]; // tag=3, length=1, payload=0xFF
-        let result = decode_scalar_value(&packet).unwrap();
-        assert_eq!(result, TelemetryValue::Number(-1.0));
-    }
-
-    #[test]
-    fn decodes_signed_negative_two_bytes() {
-        // -256 in two's complement big-endian: 0xFF 0x00
-        let packet = vec![(3u8 << 4) | 2u8, 0xFF, 0x00];
-        let result = decode_scalar_value(&packet).unwrap();
-        assert_eq!(result, TelemetryValue::Number(-256.0));
-    }
-
-    #[test]
-    fn decodes_signed_zero_length_is_zero() {
-        // Tag 3, length 0 → value 0
-        let packet = vec![(3u8 << 4)];
-        let result = decode_scalar_value(&packet).unwrap();
-        assert_eq!(result, TelemetryValue::Number(0.0));
-    }
-
-    // --- decode_character_string non-UTF-8 fallback ---
-
-    #[test]
-    fn decodes_character_string_utf8() {
-        // Tag 7, encoding 0 (UTF-8), "hi"
-        let payload = b"hi";
-        let mut packet = vec![(7u8 << 4) | (1 + payload.len()) as u8, 0u8]; // encoding=0
-        packet.extend_from_slice(payload);
-        let result = decode_scalar_value(&packet).unwrap();
-        assert_eq!(result, TelemetryValue::Text("hi".to_string()));
-    }
-
-    #[test]
-    fn property_name_round_trips_known_identifiers() {
+        assert_eq!(property_identifier_from_text("not_a_prop"), None);
         assert_eq!(
             property_name(PropertyIdentifier::PRESENT_VALUE),
             "present_value"
         );
-    }
 
-    #[test]
-    fn decodes_character_string_non_utf8_encoding_returns_hex() {
-        // Tag 7, encoding 1 (UCS-2), two bytes 0xAB 0xCD
-        let data: &[u8] = &[0xAB, 0xCD];
-        let length = 1 + data.len(); // encoding byte + data
-        let mut packet = vec![(7u8 << 4) | length as u8, 0x01u8]; // encoding=1 (UCS-2)
-        packet.extend_from_slice(data);
-        let result = decode_scalar_value(&packet).unwrap();
-        // Should fall back to hex representation
-        assert_eq!(result, TelemetryValue::Text("ABCD".to_string()));
-    }
+        assert_eq!(
+            object_type_from_text("analog_input"),
+            Some(ObjectType::ANALOG_INPUT)
+        );
+        assert_eq!(object_type_from_text("0"), Some(ObjectType::ANALOG_INPUT));
+        assert_eq!(object_type_from_text("1"), Some(ObjectType::ANALOG_OUTPUT));
+        assert_eq!(object_type_from_text("not_an_object"), None);
 
-    #[test]
-    fn decodes_empty_character_string() {
-        // Tag 7, length 0
-        let packet = vec![(7u8 << 4)];
-        let result = decode_scalar_value(&packet).unwrap();
-        assert_eq!(result, TelemetryValue::Text(String::new()));
-    }
-
-    // --- object_type_from_text with raw numeric string ---
-
-    #[test]
-    fn object_type_from_text_raw_zero() {
-        // ObjectType 0 = ANALOG_INPUT
-        let result = object_type_from_text("0");
-        assert!(result.is_some());
-        assert_eq!(result.unwrap(), ObjectType::ANALOG_INPUT);
-    }
-
-    #[test]
-    fn object_type_from_text_raw_numeric() {
-        // ObjectType 1 = ANALOG_OUTPUT
-        let result = object_type_from_text("1");
-        assert!(result.is_some());
-        assert_eq!(result.unwrap(), ObjectType::ANALOG_OUTPUT);
-    }
-
-    #[test]
-    fn object_type_name_handles_every_ten_bit_type() {
         for raw in 0..=0x3ff {
             assert!(!object_type_name(ObjectType::from_raw(raw)).is_empty());
         }
-    }
-
-    #[test]
-    fn property_identifier_from_text_raw_numeric() {
-        // PropertyIdentifier 85 = PRESENT_VALUE
-        let result = property_identifier_from_text("85");
-        assert!(result.is_some());
-        assert_eq!(result.unwrap(), PropertyIdentifier::PRESENT_VALUE);
     }
 }
 

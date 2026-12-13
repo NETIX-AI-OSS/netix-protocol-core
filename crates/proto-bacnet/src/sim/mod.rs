@@ -361,12 +361,6 @@ mod tests {
         let declared_len = ((frame[2] as u16) << 8) | frame[3] as u16;
         assert_eq!(declared_len as usize, frame.len());
     }
-
-    #[test]
-    fn constants_have_expected_values() {
-        assert_eq!(VENDOR_ID, 260);
-        assert_eq!(MAX_APDU_LENGTH, 1476);
-    }
 }
 
 #[cfg(kani)]

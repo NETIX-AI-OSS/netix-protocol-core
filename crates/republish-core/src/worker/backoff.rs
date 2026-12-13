@@ -91,48 +91,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn backoff_doubles_on_failure_and_clears_on_success() {
-        let now = Instant::now();
-        let mut backoffs = HashMap::new();
-        let polled = HashSet::from([100u32]);
-        let fail = PollOutcome {
-            failures: vec![crate::model::PointFailure {
-                point: point_on_device(100),
-                error: "timeout".into(),
-            }],
-            ..PollOutcome::default()
-        };
-        update_device_backoffs(
-            &mut backoffs,
-            &polled,
-            &fail,
-            now,
-            Duration::from_secs(300),
-            device_instance,
-        );
-        assert_eq!(backoffs.get(&100).unwrap().delay, DEVICE_BACKOFF_INITIAL);
-
-        let ok = PollOutcome {
-            samples: vec![crate::model::PointSample {
-                point: point_on_device(100),
-                value: crate::model::TelemetryValue::Number(1.0),
-                topic: String::new(),
-                timestamp_ms: 0,
-            }],
-            ..PollOutcome::default()
-        };
-        update_device_backoffs(
-            &mut backoffs,
-            &polled,
-            &ok,
-            now,
-            Duration::from_secs(300),
-            device_instance,
-        );
-        assert!(!backoffs.contains_key(&100));
-    }
-
     fn failure_outcome(device: u32) -> PollOutcome {
         PollOutcome {
             failures: vec![crate::model::PointFailure {
@@ -143,14 +101,22 @@ mod tests {
         }
     }
 
+    fn sample_for(device: u32) -> crate::model::PointSample {
+        crate::model::PointSample {
+            point: point_on_device(device),
+            value: crate::model::TelemetryValue::Number(1.0),
+            topic: String::new(),
+            timestamp_ms: 0,
+        }
+    }
+
     #[test]
-    fn backoff_doubles_then_clamps_at_max_delay() {
+    fn backoff_escalates_clamps_and_clears_on_recovery() {
         let now = Instant::now();
         let mut backoffs = HashMap::new();
         let polled = HashSet::from([7u32]);
         let max = Duration::from_secs(15);
 
-        // First failure: no prior backoff -> initial (clamped to max if smaller).
         let messages = update_device_backoffs(
             &mut backoffs,
             &polled,
@@ -160,15 +126,15 @@ mod tests {
             device_instance,
         );
         assert_eq!(backoffs.get(&7).unwrap().delay, DEVICE_BACKOFF_INITIAL);
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].0, LogLevel::Warning);
-        assert!(messages[0].1.contains("all reads failed"));
         assert_eq!(
             backoffs.get(&7).unwrap().until,
             now + DEVICE_BACKOFF_INITIAL
         );
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].0, LogLevel::Warning);
+        assert!(messages[0].1.contains("all reads failed"));
 
-        // Second failure: 10s * 2 = 20s, clamped down to the 15s max.
+        // Second failure doubles 10s -> 20s, clamped to max (15s).
         update_device_backoffs(
             &mut backoffs,
             &polled,
@@ -178,38 +144,16 @@ mod tests {
             device_instance,
         );
         assert_eq!(backoffs.get(&7).unwrap().delay, max);
-    }
 
-    #[test]
-    fn clear_message_emitted_when_device_recovers() {
-        let now = Instant::now();
-        let mut backoffs = HashMap::new();
-        let polled = HashSet::from([9u32]);
-        update_device_backoffs(
-            &mut backoffs,
-            &polled,
-            &failure_outcome(9),
-            now,
-            Duration::from_secs(300),
-            device_instance,
-        );
-        let ok = PollOutcome {
-            samples: vec![crate::model::PointSample {
-                point: point_on_device(9),
-                value: crate::model::TelemetryValue::Number(1.0),
-                topic: String::new(),
-                timestamp_ms: 0,
-            }],
+        // Partial success (one sample + one failure) clears the backoff and logs recovery.
+        let partial = PollOutcome {
+            samples: vec![sample_for(7)],
+            failures: failure_outcome(7).failures,
             ..PollOutcome::default()
         };
-        let messages = update_device_backoffs(
-            &mut backoffs,
-            &polled,
-            &ok,
-            now,
-            Duration::from_secs(300),
-            device_instance,
-        );
+        let messages =
+            update_device_backoffs(&mut backoffs, &polled, &partial, now, max, device_instance);
+        assert!(!backoffs.contains_key(&7));
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].0, LogLevel::Info);
         assert!(messages[0].1.contains("backoff cleared"));
@@ -217,23 +161,20 @@ mod tests {
 
     #[test]
     fn device_without_numeric_instance_is_ignored() {
-        // Non-numeric device_instance -> None: no clear, no escalate.
         let now = Instant::now();
         let mut backoffs = HashMap::new();
         let mut addressing = Addressing::new();
         addressing.insert("device_instance".into(), serde_json::json!("not-a-number"));
-        let point = PointConfig {
-            addressing,
-            ..PointConfig::default()
-        };
         let outcome = PollOutcome {
             failures: vec![crate::model::PointFailure {
-                point,
+                point: PointConfig {
+                    addressing,
+                    ..PointConfig::default()
+                },
                 error: "x".into(),
             }],
             ..PollOutcome::default()
         };
-        // The unresolved device is not in polled_devices, so nothing happens.
         let messages = update_device_backoffs(
             &mut backoffs,
             &HashSet::new(),

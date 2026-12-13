@@ -79,85 +79,41 @@ mod tests {
     }
 
     #[test]
-    fn new_buffer_is_empty() {
-        let buf = LogBuffer::new(10);
-        assert!(buf.entries().is_empty());
-    }
-
-    #[test]
-    fn push_increments_sequence() {
-        let mut buf = LogBuffer::new(10);
-        buf.push(LogLevel::Info, "first");
-        buf.push(LogLevel::Warning, "second");
-
-        let entries: Vec<_> = buf.entries().iter().collect();
-        assert_eq!(entries[0].sequence, 1);
-        assert_eq!(entries[1].sequence, 2);
-    }
-
-    #[test]
-    fn push_records_level_and_message() {
-        let mut buf = LogBuffer::new(10);
-        buf.push(LogLevel::Error, "boom");
-
-        let entry = buf.entries().front().unwrap();
-        assert_eq!(entry.level, LogLevel::Error);
-        assert_eq!(entry.message, "boom");
-    }
-
-    #[test]
-    fn ring_eviction_drops_oldest_when_capacity_exceeded() {
+    fn ring_buffer_push_evict_and_clear_preserves_monotonic_sequence() {
         let mut buf = LogBuffer::new(3);
+        assert!(buf.entries().is_empty());
+
         buf.push(LogLevel::Info, "a");
-        buf.push(LogLevel::Info, "b");
-        buf.push(LogLevel::Info, "c");
+        buf.push(LogLevel::Warning, "b");
+        buf.push(LogLevel::Error, "c");
         buf.push(LogLevel::Info, "d"); // evicts "a"
 
-        assert_eq!(buf.entries().len(), 3);
-        let messages: Vec<&str> = buf.entries().iter().map(|e| e.message.as_str()).collect();
-        assert_eq!(messages, vec!["b", "c", "d"]);
-    }
-
-    #[test]
-    fn capacity_of_one_only_keeps_latest() {
-        let mut buf = LogBuffer::new(1);
-        buf.push(LogLevel::Info, "first");
-        buf.push(LogLevel::Info, "second");
-
-        assert_eq!(buf.entries().len(), 1);
-        assert_eq!(buf.entries().front().unwrap().message, "second");
-    }
-
-    #[test]
-    fn clear_empties_entries() {
-        let mut buf = LogBuffer::new(10);
-        buf.push(LogLevel::Info, "hello");
-        buf.push(LogLevel::Warning, "world");
-        buf.clear();
-
-        assert!(buf.entries().is_empty());
-    }
-
-    #[test]
-    fn sequence_continues_after_clear() {
-        let mut buf = LogBuffer::new(10);
-        buf.push(LogLevel::Info, "a");
-        buf.push(LogLevel::Info, "b");
-        buf.clear();
-        buf.push(LogLevel::Info, "c");
-
-        // Sequence is NOT reset by clear, it monotonically increases.
-        assert_eq!(buf.entries().front().unwrap().sequence, 3);
-    }
-
-    #[test]
-    fn elapsed_is_non_decreasing() {
-        let mut buf = LogBuffer::new(10);
-        buf.push(LogLevel::Info, "first");
-        // elapsed() resolution should show consecutive pushes are non-negative.
-        buf.push(LogLevel::Info, "second");
-
         let entries: Vec<_> = buf.entries().iter().collect();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|e| (e.sequence, e.level, e.message.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (2, LogLevel::Warning, "b"),
+                (3, LogLevel::Error, "c"),
+                (4, LogLevel::Info, "d"),
+            ]
+        );
         assert!(entries[1].elapsed >= entries[0].elapsed);
+        assert!(entries[2].elapsed >= entries[1].elapsed);
+
+        // Clear drops entries without resetting the monotonic sequence counter.
+        buf.clear();
+        assert!(buf.entries().is_empty());
+        buf.push(LogLevel::Info, "e");
+        assert_eq!(buf.entries().front().unwrap().sequence, 5);
+
+        let mut single = LogBuffer::new(1);
+        single.push(LogLevel::Info, "first");
+        single.push(LogLevel::Info, "second");
+        assert_eq!(single.entries().len(), 1);
+        assert_eq!(single.entries().front().unwrap().message, "second");
     }
 }
