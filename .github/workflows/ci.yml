@@ -17,8 +17,7 @@ permissions:
 # Set PROTOCOL_CI_RUNNER to a JSON string such as "ubuntu-26.04" when the self-hosted pool is unavailable.
 jobs:
   check:
-    # Fork pull requests never reach the self-hosted runners (CI-01). They still run when
-    # PROTOCOL_CI_RUNNER selects a GitHub-hosted Ubuntu runner, so a fork PR is never green untested.
+    # Fork PRs never reach the self-hosted fallback; they run when PROTOCOL_CI_RUNNER is GitHub-hosted ubuntu- (CI-01).
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository || startsWith(vars.PROTOCOL_CI_RUNNER, '"ubuntu-')
     runs-on: ${{ fromJSON(vars.PROTOCOL_CI_RUNNER || '{"group":"e2e-worker","labels":["build-only"]}') }}
     container: rust:bookworm
@@ -56,8 +55,7 @@ jobs:
         run: cargo test --locked -p proto-api -p sim-core -p republish-core
 
   headless:
-    # Fork pull requests never reach the self-hosted runners (CI-01). They still run when
-    # PROTOCOL_CI_RUNNER selects a GitHub-hosted Ubuntu runner, so a fork PR is never green untested.
+    # Fork PRs never reach the self-hosted fallback; they run when PROTOCOL_CI_RUNNER is GitHub-hosted ubuntu- (CI-01).
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository || startsWith(vars.PROTOCOL_CI_RUNNER, '"ubuntu-')
     name: Headless republish-core (no gui feature)
     runs-on: ${{ fromJSON(vars.PROTOCOL_CI_RUNNER || '{"group":"e2e-worker","labels":["build-only"]}') }}
@@ -96,8 +94,7 @@ jobs:
           cargo check --locked -p proto-opcua --features republish
 
   feature-matrix:
-    # Fork pull requests never reach the self-hosted runners (CI-01). They still run when
-    # PROTOCOL_CI_RUNNER selects a GitHub-hosted Ubuntu runner, so a fork PR is never green untested.
+    # Fork PRs never reach the self-hosted fallback; they run when PROTOCOL_CI_RUNNER is GitHub-hosted ubuntu- (CI-01).
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository || startsWith(vars.PROTOCOL_CI_RUNNER, '"ubuntu-')
     name: Adapter feature permutations (${{ matrix.package }})
     runs-on: ${{ fromJSON(vars.PROTOCOL_CI_RUNNER || '{"group":"e2e-worker","labels":["build-only"]}') }}
@@ -139,8 +136,7 @@ jobs:
           exit "$result"
 
   all-features:
-    # Fork pull requests never reach the self-hosted runners (CI-01). They still run when
-    # PROTOCOL_CI_RUNNER selects a GitHub-hosted Ubuntu runner, so a fork PR is never green untested.
+    # Fork PRs never reach the self-hosted fallback; they run when PROTOCOL_CI_RUNNER is GitHub-hosted ubuntu- (CI-01).
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository || startsWith(vars.PROTOCOL_CI_RUNNER, '"ubuntu-')
     name: Workspace all-features
     runs-on: ${{ fromJSON(vars.PROTOCOL_CI_RUNNER || '{"group":"e2e-worker","labels":["build-only"]}') }}
@@ -170,8 +166,7 @@ jobs:
         run: cargo test --locked --workspace --all-features
 
   loopback-smoke:
-    # Fork pull requests never reach the self-hosted runners (CI-01). They still run when
-    # PROTOCOL_CI_RUNNER selects a GitHub-hosted Ubuntu runner, so a fork PR is never green untested.
+    # Fork PRs never reach the self-hosted fallback; they run when PROTOCOL_CI_RUNNER is GitHub-hosted ubuntu- (CI-01).
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository || startsWith(vars.PROTOCOL_CI_RUNNER, '"ubuntu-')
     name: Cross-protocol republish loopbacks
     runs-on: ${{ fromJSON(vars.PROTOCOL_CI_RUNNER || '{"group":"e2e-worker","labels":["build-only"]}') }}
@@ -205,8 +200,7 @@ jobs:
           cargo test --locked -p proto-opcua --features sim,republish --test secured_loopback
 
   cargo-deny:
-    # Fork pull requests never reach the self-hosted runners (CI-01). They still run when
-    # PROTOCOL_CI_RUNNER selects a GitHub-hosted Ubuntu runner, so a fork PR is never green untested.
+    # Fork PRs never reach the self-hosted fallback; they run when PROTOCOL_CI_RUNNER is GitHub-hosted ubuntu- (CI-01).
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository || startsWith(vars.PROTOCOL_CI_RUNNER, '"ubuntu-')
     name: License and advisory gate
     runs-on: ${{ fromJSON(vars.PROTOCOL_CI_RUNNER || '{"group":"e2e-worker","labels":["build-only"]}') }}
@@ -231,8 +225,7 @@ jobs:
         run: cargo deny check
 
   fuzz-compile:
-    # Fork pull requests never reach the self-hosted runners (CI-01). They still run when
-    # PROTOCOL_CI_RUNNER selects a GitHub-hosted Ubuntu runner, so a fork PR is never green untested.
+    # Fork PRs never reach the self-hosted fallback; they run when PROTOCOL_CI_RUNNER is GitHub-hosted ubuntu- (CI-01).
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository || startsWith(vars.PROTOCOL_CI_RUNNER, '"ubuntu-')
     name: Fuzz target compile check
     runs-on: ${{ fromJSON(vars.PROTOCOL_CI_RUNNER || '{"group":"e2e-worker","labels":["build-only"]}') }}
@@ -255,8 +248,7 @@ jobs:
         run: cargo build --locked --manifest-path crates/proto-bacnet/fuzz/Cargo.toml --bins
 
   kani:
-    # Fork pull requests never reach the self-hosted runners (CI-01). They still run when
-    # PROTOCOL_CI_RUNNER selects a GitHub-hosted Ubuntu runner, so a fork PR is never green untested.
+    # Fork PRs never reach the self-hosted fallback; they run when PROTOCOL_CI_RUNNER is GitHub-hosted ubuntu- (CI-01).
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository || startsWith(vars.PROTOCOL_CI_RUNNER, '"ubuntu-')
     name: Kani decoder proofs
     runs-on: ${{ fromJSON(vars.PROTOCOL_CI_RUNNER || '{"group":"e2e-worker","labels":["build-only"]}') }}
@@ -284,8 +276,7 @@ jobs:
         run: bash .github/scripts/kani.sh
 
   coverage:
-    # Fork pull requests never reach the self-hosted runners (CI-01). They still run when
-    # PROTOCOL_CI_RUNNER selects a GitHub-hosted Ubuntu runner, so a fork PR is never green untested.
+    # Fork PRs never reach the self-hosted fallback; they run when PROTOCOL_CI_RUNNER is GitHub-hosted ubuntu- (CI-01).
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository || startsWith(vars.PROTOCOL_CI_RUNNER, '"ubuntu-')
     name: LLVM coverage (republish-core 100% line gate)
     runs-on: ${{ fromJSON(vars.PROTOCOL_CI_RUNNER || '{"group":"e2e-worker","labels":["build-only"]}') }}
