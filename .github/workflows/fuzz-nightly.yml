@@ -52,7 +52,7 @@ jobs:
         run: |
           secs="${{ github.event.inputs.seconds_per_target || '180' }}"
           cargo +nightly fuzz run "${{ matrix.target }}" --fuzz-dir crates/proto-bacnet/fuzz -- -max_total_time="$secs"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: fuzz-${{ matrix.target }}
