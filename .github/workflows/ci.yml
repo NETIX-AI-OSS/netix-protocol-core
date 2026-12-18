@@ -17,13 +17,15 @@ permissions:
 # Set PROTOCOL_CI_RUNNER to a JSON string such as "ubuntu-26.04" when the self-hosted pool is unavailable.
 jobs:
   check:
+    # Fork PRs never reach the self-hosted fallback; they run when PROTOCOL_CI_RUNNER is GitHub-hosted ubuntu- (CI-01).
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository || startsWith(vars.PROTOCOL_CI_RUNNER, '"ubuntu-')
     runs-on: ${{ fromJSON(vars.PROTOCOL_CI_RUNNER || '{"group":"e2e-worker","labels":["build-only"]}') }}
     container: rust:bookworm
     timeout-minutes: 30
     steps:
       - name: Install container build tools
         run: apt-get update && apt-get install -y --no-install-recommends cmake perl pkg-config
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
       - name: Use the image Rust and install lint components
         run: |
           printf 'RUSTUP_TOOLCHAIN=%s\n' "${RUST_VERSION:?missing from the Rust image}" >> "$GITHUB_ENV"
@@ -53,6 +55,8 @@ jobs:
         run: cargo test --locked -p proto-api -p sim-core -p republish-core
 
   headless:
+    # Fork PRs never reach the self-hosted fallback; they run when PROTOCOL_CI_RUNNER is GitHub-hosted ubuntu- (CI-01).
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository || startsWith(vars.PROTOCOL_CI_RUNNER, '"ubuntu-')
     name: Headless republish-core (no gui feature)
     runs-on: ${{ fromJSON(vars.PROTOCOL_CI_RUNNER || '{"group":"e2e-worker","labels":["build-only"]}') }}
     container: rust:bookworm
@@ -60,7 +64,7 @@ jobs:
     steps:
       - name: Install container build tools
         run: apt-get update && apt-get install -y --no-install-recommends cmake perl pkg-config
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
       - name: Use the image Rust and install lint components
         run: |
           printf 'RUSTUP_TOOLCHAIN=%s\n' "${RUST_VERSION:?missing from the Rust image}" >> "$GITHUB_ENV"
@@ -90,6 +94,8 @@ jobs:
           cargo check --locked -p proto-opcua --features republish
 
   feature-matrix:
+    # Fork PRs never reach the self-hosted fallback; they run when PROTOCOL_CI_RUNNER is GitHub-hosted ubuntu- (CI-01).
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository || startsWith(vars.PROTOCOL_CI_RUNNER, '"ubuntu-')
     name: Adapter feature permutations (${{ matrix.package }})
     runs-on: ${{ fromJSON(vars.PROTOCOL_CI_RUNNER || '{"group":"e2e-worker","labels":["build-only"]}') }}
     container: rust:bookworm
@@ -101,7 +107,7 @@ jobs:
     steps:
       - name: Install container build tools
         run: apt-get update && apt-get install -y --no-install-recommends cmake perl pkg-config
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
       - name: Use the preinstalled stable Rust
         run: printf 'RUSTUP_TOOLCHAIN=%s\n' "${RUST_VERSION:?missing from the Rust image}" >> "$GITHUB_ENV"
       # Deletes target/ from the runner host when the job ends, after rust-cache has saved (post steps run in reverse).
@@ -130,6 +136,8 @@ jobs:
           exit "$result"
 
   all-features:
+    # Fork PRs never reach the self-hosted fallback; they run when PROTOCOL_CI_RUNNER is GitHub-hosted ubuntu- (CI-01).
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository || startsWith(vars.PROTOCOL_CI_RUNNER, '"ubuntu-')
     name: Workspace all-features
     runs-on: ${{ fromJSON(vars.PROTOCOL_CI_RUNNER || '{"group":"e2e-worker","labels":["build-only"]}') }}
     container: rust:bookworm
@@ -138,7 +146,7 @@ jobs:
     steps:
       - name: Install container build tools
         run: apt-get update && apt-get install -y --no-install-recommends cmake perl pkg-config
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
       - name: Use the preinstalled stable Rust
         run: printf 'RUSTUP_TOOLCHAIN=%s\n' "${RUST_VERSION:?missing from the Rust image}" >> "$GITHUB_ENV"
       # Deletes target/ from the runner host when the job ends, after rust-cache has saved (post steps run in reverse).
@@ -158,6 +166,8 @@ jobs:
         run: cargo test --locked --workspace --all-features
 
   loopback-smoke:
+    # Fork PRs never reach the self-hosted fallback; they run when PROTOCOL_CI_RUNNER is GitHub-hosted ubuntu- (CI-01).
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository || startsWith(vars.PROTOCOL_CI_RUNNER, '"ubuntu-')
     name: Cross-protocol republish loopbacks
     runs-on: ${{ fromJSON(vars.PROTOCOL_CI_RUNNER || '{"group":"e2e-worker","labels":["build-only"]}') }}
     container: rust:bookworm
@@ -165,7 +175,7 @@ jobs:
     steps:
       - name: Install container build tools
         run: apt-get update && apt-get install -y --no-install-recommends cmake perl pkg-config
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
       - name: Use the preinstalled stable Rust
         run: printf 'RUSTUP_TOOLCHAIN=%s\n' "${RUST_VERSION:?missing from the Rust image}" >> "$GITHUB_ENV"
       # Deletes target/ from the runner host when the job ends, after rust-cache has saved (post steps run in reverse).
@@ -190,6 +200,8 @@ jobs:
           cargo test --locked -p proto-opcua --features sim,republish --test secured_loopback
 
   cargo-deny:
+    # Fork PRs never reach the self-hosted fallback; they run when PROTOCOL_CI_RUNNER is GitHub-hosted ubuntu- (CI-01).
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository || startsWith(vars.PROTOCOL_CI_RUNNER, '"ubuntu-')
     name: License and advisory gate
     runs-on: ${{ fromJSON(vars.PROTOCOL_CI_RUNNER || '{"group":"e2e-worker","labels":["build-only"]}') }}
     container: rust:bookworm
@@ -197,7 +209,7 @@ jobs:
     steps:
       - name: Install container build tools
         run: apt-get update && apt-get install -y --no-install-recommends cmake perl pkg-config
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
       - name: Use the preinstalled stable Rust
         run: printf 'RUSTUP_TOOLCHAIN=%s\n' "${RUST_VERSION:?missing from the Rust image}" >> "$GITHUB_ENV"
       # Deletes target/ from the runner host when the job ends, after rust-cache has saved (post steps run in reverse).
@@ -213,6 +225,8 @@ jobs:
         run: cargo deny check
 
   fuzz-compile:
+    # Fork PRs never reach the self-hosted fallback; they run when PROTOCOL_CI_RUNNER is GitHub-hosted ubuntu- (CI-01).
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository || startsWith(vars.PROTOCOL_CI_RUNNER, '"ubuntu-')
     name: Fuzz target compile check
     runs-on: ${{ fromJSON(vars.PROTOCOL_CI_RUNNER || '{"group":"e2e-worker","labels":["build-only"]}') }}
     container: rust:bookworm
@@ -220,7 +234,7 @@ jobs:
     steps:
       - name: Install container build tools
         run: apt-get update && apt-get install -y --no-install-recommends cmake perl pkg-config
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
       - name: Use the preinstalled stable Rust
         run: printf 'RUSTUP_TOOLCHAIN=%s\n' "${RUST_VERSION:?missing from the Rust image}" >> "$GITHUB_ENV"
       # Deletes target/ from the runner host when the job ends, after rust-cache has saved (post steps run in reverse).
@@ -234,6 +248,8 @@ jobs:
         run: cargo build --locked --manifest-path crates/proto-bacnet/fuzz/Cargo.toml --bins
 
   kani:
+    # Fork PRs never reach the self-hosted fallback; they run when PROTOCOL_CI_RUNNER is GitHub-hosted ubuntu- (CI-01).
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository || startsWith(vars.PROTOCOL_CI_RUNNER, '"ubuntu-')
     name: Kani decoder proofs
     runs-on: ${{ fromJSON(vars.PROTOCOL_CI_RUNNER || '{"group":"e2e-worker","labels":["build-only"]}') }}
     # The ARM64 Kani release needs glibc 2.39 or newer.
@@ -242,7 +258,7 @@ jobs:
     steps:
       - name: Install container build tools
         run: apt-get update && apt-get install -y --no-install-recommends cmake perl pkg-config procps
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
       # Deletes target/ from the runner host when the job ends, after rust-cache has saved (post steps run in reverse).
       - uses: ./.github/actions/clean-workspace
       - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
@@ -260,6 +276,8 @@ jobs:
         run: bash .github/scripts/kani.sh
 
   coverage:
+    # Fork PRs never reach the self-hosted fallback; they run when PROTOCOL_CI_RUNNER is GitHub-hosted ubuntu- (CI-01).
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository || startsWith(vars.PROTOCOL_CI_RUNNER, '"ubuntu-')
     name: LLVM coverage (republish-core 100% line gate)
     runs-on: ${{ fromJSON(vars.PROTOCOL_CI_RUNNER || '{"group":"e2e-worker","labels":["build-only"]}') }}
     container: rust:1.96.0-bookworm
@@ -267,7 +285,7 @@ jobs:
     steps:
       - name: Install container build tools
         run: apt-get update && apt-get install -y --no-install-recommends cmake perl pkg-config
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
       # Nightly enables #[coverage(off)] (excludes unreachable OS-fault paths).
       - uses: dtolnay/rust-toolchain@67ef31d5b988238dd797d409d6f9574278e20537 # nightly
         with:
