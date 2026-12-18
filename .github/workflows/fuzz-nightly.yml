@@ -36,7 +36,7 @@ jobs:
     steps:
       - name: Install container build tools
         run: apt-get update && apt-get install -y --no-install-recommends cmake perl pkg-config
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
       - uses: dtolnay/rust-toolchain@67ef31d5b988238dd797d409d6f9574278e20537 # nightly
         with:
           toolchain: nightly
@@ -52,7 +52,7 @@ jobs:
         run: |
           secs="${{ github.event.inputs.seconds_per_target || '180' }}"
           cargo +nightly fuzz run "${{ matrix.target }}" --fuzz-dir crates/proto-bacnet/fuzz -- -max_total_time="$secs"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: fuzz-${{ matrix.target }}
