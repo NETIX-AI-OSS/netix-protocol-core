@@ -31,6 +31,7 @@ jobs:
       # Deletes target/ from the runner host when the job ends, after rust-cache has saved (post steps run in reverse).
       - uses: ./.github/actions/clean-workspace
       - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+        if: ${{ runner.environment == 'github-hosted' }}
         with:
           # Only main saves: a PR restores main's cache instead of evicting it with its own.
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -67,6 +68,7 @@ jobs:
       # Deletes target/ from the runner host when the job ends, after rust-cache has saved (post steps run in reverse).
       - uses: ./.github/actions/clean-workspace
       - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+        if: ${{ runner.environment == 'github-hosted' }}
         with:
           # Only main saves: a PR restores main's cache instead of evicting it with its own.
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -105,6 +107,7 @@ jobs:
       # Deletes target/ from the runner host when the job ends, after rust-cache has saved (post steps run in reverse).
       - uses: ./.github/actions/clean-workspace
       - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+        if: ${{ runner.environment == 'github-hosted' }}
         with:
           # Only main saves: a PR restores main's cache instead of evicting it with its own.
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -141,6 +144,7 @@ jobs:
       # Deletes target/ from the runner host when the job ends, after rust-cache has saved (post steps run in reverse).
       - uses: ./.github/actions/clean-workspace
       - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+        if: ${{ runner.environment == 'github-hosted' }}
         with:
           # Only main saves: a PR restores main's cache instead of evicting it with its own.
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -167,6 +171,7 @@ jobs:
       # Deletes target/ from the runner host when the job ends, after rust-cache has saved (post steps run in reverse).
       - uses: ./.github/actions/clean-workspace
       - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+        if: ${{ runner.environment == 'github-hosted' }}
         with:
           # Only main saves: a PR restores main's cache instead of evicting it with its own.
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -198,6 +203,7 @@ jobs:
       # Deletes target/ from the runner host when the job ends, after rust-cache has saved (post steps run in reverse).
       - uses: ./.github/actions/clean-workspace
       - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+        if: ${{ runner.environment == 'github-hosted' }}
         with:
           # Only main saves: a PR restores main's cache instead of evicting it with its own.
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -220,6 +226,7 @@ jobs:
       # Deletes target/ from the runner host when the job ends, after rust-cache has saved (post steps run in reverse).
       - uses: ./.github/actions/clean-workspace
       - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+        if: ${{ runner.environment == 'github-hosted' }}
         with:
           # Only main saves: a PR restores main's cache instead of evicting it with its own.
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -239,6 +246,7 @@ jobs:
       # Deletes target/ from the runner host when the job ends, after rust-cache has saved (post steps run in reverse).
       - uses: ./.github/actions/clean-workspace
       - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+        if: ${{ runner.environment == 'github-hosted' }}
         with:
           # Only main saves: a PR restores main's cache instead of evicting it with its own.
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -268,6 +276,7 @@ jobs:
       # Deletes target/ from the runner host when the job ends, after rust-cache has saved (post steps run in reverse).
       - uses: ./.github/actions/clean-workspace
       - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+        if: ${{ runner.environment == 'github-hosted' }}
         with:
           # Only main saves: a PR restores main's cache instead of evicting it with its own.
           save-if: ${{ github.ref == 'refs/heads/main' }}
