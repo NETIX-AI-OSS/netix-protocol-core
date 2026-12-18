@@ -36,13 +36,13 @@ jobs:
     steps:
       - name: Install container build tools
         run: apt-get update && apt-get install -y --no-install-recommends cmake perl pkg-config
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
-      - uses: dtolnay/rust-toolchain@67ef31d5b988238dd797d409d6f9574278e20537 # nightly
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # nightly
         with:
           toolchain: nightly
           components: llvm-tools-preview
       - uses: ./.github/actions/clean-workspace
-      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         if: ${{ runner.environment == 'github-hosted' }}
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -52,7 +52,7 @@ jobs:
         run: |
           secs="${{ github.event.inputs.seconds_per_target || '180' }}"
           cargo +nightly fuzz run "${{ matrix.target }}" --fuzz-dir crates/proto-bacnet/fuzz -- -max_total_time="$secs"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: fuzz-${{ matrix.target }}
