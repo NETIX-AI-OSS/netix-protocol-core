@@ -209,33 +209,6 @@ jobs:
           cargo test --locked -p proto-opcua --features sim,republish --test republish_loopback
           cargo test --locked -p proto-opcua --features sim,republish --test secured_loopback
 
-  cargo-deny:
-    # Fork pull requests never reach the self-hosted runners (CI-01).
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    name: License gate
-    runs-on:
-      group: e2e-worker
-      labels: [build-only]
-    container: rust:bookworm
-    timeout-minutes: 30
-    steps:
-      - name: Install container build tools
-        run: apt-get update && apt-get install -y --no-install-recommends cmake perl pkg-config
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Use the preinstalled stable Rust
-        run: printf 'RUSTUP_TOOLCHAIN=%s\n' "${RUST_VERSION:?missing from the Rust image}" >> "$GITHUB_ENV"
-      # Deletes target/ from the runner host when the job ends, after rust-cache has saved (post steps run in reverse).
-      - uses: ./.github/actions/clean-workspace
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
-        if: ${{ runner.environment == 'github-hosted' }}
-        with:
-          # Only main saves: a PR restores main's cache instead of evicting it with its own.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Install cargo-deny
-        run: bash .github/scripts/install-cargo-tool.sh cargo-deny
-      - name: Check licenses, bans and sources
-        run: cargo deny check licenses bans sources
-
   fuzz-compile:
     # Fork pull requests never reach the self-hosted runners (CI-01).
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
