@@ -14,12 +14,14 @@ env:
 
 permissions:
   contents: read
-# Set PROTOCOL_CI_RUNNER to a JSON string such as "ubuntu-26.04" when the self-hosted pool is unavailable.
+
 jobs:
   check:
-    # Fork PRs never reach the self-hosted fallback; they run when PROTOCOL_CI_RUNNER is GitHub-hosted ubuntu- (CI-01).
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository || startsWith(vars.PROTOCOL_CI_RUNNER, '"ubuntu-')
-    runs-on: ${{ fromJSON(vars.PROTOCOL_CI_RUNNER || '{"group":"e2e-worker","labels":["build-only"]}') }}
+    # Fork pull requests never reach the self-hosted runners (CI-01).
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on:
+      group: e2e-worker
+      labels: [build-only]
     container: rust:bookworm
     timeout-minutes: 30
     steps:
@@ -55,10 +57,12 @@ jobs:
         run: cargo test --locked -p proto-api -p sim-core -p republish-core
 
   headless:
-    # Fork PRs never reach the self-hosted fallback; they run when PROTOCOL_CI_RUNNER is GitHub-hosted ubuntu- (CI-01).
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository || startsWith(vars.PROTOCOL_CI_RUNNER, '"ubuntu-')
+    # Fork pull requests never reach the self-hosted runners (CI-01).
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Headless republish-core (no gui feature)
-    runs-on: ${{ fromJSON(vars.PROTOCOL_CI_RUNNER || '{"group":"e2e-worker","labels":["build-only"]}') }}
+    runs-on:
+      group: e2e-worker
+      labels: [build-only]
     container: rust:bookworm
     timeout-minutes: 30
     steps:
@@ -94,10 +98,12 @@ jobs:
           cargo check --locked -p proto-opcua --features republish
 
   feature-matrix:
-    # Fork PRs never reach the self-hosted fallback; they run when PROTOCOL_CI_RUNNER is GitHub-hosted ubuntu- (CI-01).
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository || startsWith(vars.PROTOCOL_CI_RUNNER, '"ubuntu-')
+    # Fork pull requests never reach the self-hosted runners (CI-01).
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Adapter feature permutations (${{ matrix.package }})
-    runs-on: ${{ fromJSON(vars.PROTOCOL_CI_RUNNER || '{"group":"e2e-worker","labels":["build-only"]}') }}
+    runs-on:
+      group: e2e-worker
+      labels: [build-only]
     container: rust:bookworm
     timeout-minutes: 30
     strategy:
@@ -136,10 +142,12 @@ jobs:
           exit "$result"
 
   all-features:
-    # Fork PRs never reach the self-hosted fallback; they run when PROTOCOL_CI_RUNNER is GitHub-hosted ubuntu- (CI-01).
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository || startsWith(vars.PROTOCOL_CI_RUNNER, '"ubuntu-')
+    # Fork pull requests never reach the self-hosted runners (CI-01).
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Workspace all-features
-    runs-on: ${{ fromJSON(vars.PROTOCOL_CI_RUNNER || '{"group":"e2e-worker","labels":["build-only"]}') }}
+    runs-on:
+      group: e2e-worker
+      labels: [build-only]
     container: rust:bookworm
     # Cold ARM64 builds compile the GUI and every protocol adapter from scratch.
     timeout-minutes: 90
@@ -166,10 +174,12 @@ jobs:
         run: cargo test --locked --workspace --all-features
 
   loopback-smoke:
-    # Fork PRs never reach the self-hosted fallback; they run when PROTOCOL_CI_RUNNER is GitHub-hosted ubuntu- (CI-01).
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository || startsWith(vars.PROTOCOL_CI_RUNNER, '"ubuntu-')
+    # Fork pull requests never reach the self-hosted runners (CI-01).
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Cross-protocol republish loopbacks
-    runs-on: ${{ fromJSON(vars.PROTOCOL_CI_RUNNER || '{"group":"e2e-worker","labels":["build-only"]}') }}
+    runs-on:
+      group: e2e-worker
+      labels: [build-only]
     container: rust:bookworm
     timeout-minutes: 30
     steps:
@@ -200,10 +210,12 @@ jobs:
           cargo test --locked -p proto-opcua --features sim,republish --test secured_loopback
 
   cargo-deny:
-    # Fork PRs never reach the self-hosted fallback; they run when PROTOCOL_CI_RUNNER is GitHub-hosted ubuntu- (CI-01).
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository || startsWith(vars.PROTOCOL_CI_RUNNER, '"ubuntu-')
+    # Fork pull requests never reach the self-hosted runners (CI-01).
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: License and advisory gate
-    runs-on: ${{ fromJSON(vars.PROTOCOL_CI_RUNNER || '{"group":"e2e-worker","labels":["build-only"]}') }}
+    runs-on:
+      group: e2e-worker
+      labels: [build-only]
     container: rust:bookworm
     timeout-minutes: 30
     steps:
@@ -225,10 +237,12 @@ jobs:
         run: cargo deny check
 
   fuzz-compile:
-    # Fork PRs never reach the self-hosted fallback; they run when PROTOCOL_CI_RUNNER is GitHub-hosted ubuntu- (CI-01).
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository || startsWith(vars.PROTOCOL_CI_RUNNER, '"ubuntu-')
+    # Fork pull requests never reach the self-hosted runners (CI-01).
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Fuzz target compile check
-    runs-on: ${{ fromJSON(vars.PROTOCOL_CI_RUNNER || '{"group":"e2e-worker","labels":["build-only"]}') }}
+    runs-on:
+      group: e2e-worker
+      labels: [build-only]
     container: rust:bookworm
     timeout-minutes: 30
     steps:
@@ -248,10 +262,12 @@ jobs:
         run: cargo build --locked --manifest-path crates/proto-bacnet/fuzz/Cargo.toml --bins
 
   kani:
-    # Fork PRs never reach the self-hosted fallback; they run when PROTOCOL_CI_RUNNER is GitHub-hosted ubuntu- (CI-01).
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository || startsWith(vars.PROTOCOL_CI_RUNNER, '"ubuntu-')
+    # Fork pull requests never reach the self-hosted runners (CI-01).
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Kani decoder proofs
-    runs-on: ${{ fromJSON(vars.PROTOCOL_CI_RUNNER || '{"group":"e2e-worker","labels":["build-only"]}') }}
+    runs-on:
+      group: e2e-worker
+      labels: [build-only]
     # The ARM64 Kani release needs glibc 2.39 or newer.
     container: rust:trixie
     timeout-minutes: 45
@@ -276,10 +292,12 @@ jobs:
         run: bash .github/scripts/kani.sh
 
   coverage:
-    # Fork PRs never reach the self-hosted fallback; they run when PROTOCOL_CI_RUNNER is GitHub-hosted ubuntu- (CI-01).
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository || startsWith(vars.PROTOCOL_CI_RUNNER, '"ubuntu-')
+    # Fork pull requests never reach the self-hosted runners (CI-01).
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: LLVM coverage (republish-core 100% line gate)
-    runs-on: ${{ fromJSON(vars.PROTOCOL_CI_RUNNER || '{"group":"e2e-worker","labels":["build-only"]}') }}
+    runs-on:
+      group: e2e-worker
+      labels: [build-only]
     container: rust:1.96.0-bookworm
     timeout-minutes: 45
     steps:
