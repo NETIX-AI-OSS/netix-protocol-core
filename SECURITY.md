@@ -6,7 +6,7 @@
 
 NETIX maintains **ISO/IEC 27001** and **SOC 2 Type II** certifications covering organizational information security management, secure SDLC, access control, change management, and incident response. This repository implements the protocol-level **UL 2900-1 / UL 2900-2-2** software engineering controls:
 
-- Continuous `cargo-deny` advisory and licence checks (`deny.toml`, `.github/workflows/ci.yml`).
+- Continuous `cargo-deny` licence, ban and source checks (`deny.toml`, `.github/workflows/ci.yml`); RustSec advisories are checked outside CI with `cargo deny check advisories`.
 - Automated compilation checks and nightly `cargo-fuzz` (`libFuzzer` with sanitizers) across BACnet NPDU/APDU, service, BVLC/SC/MS/TP, and scalar value decoders (`.github/workflows/fuzz-nightly.yml`).
 - Deterministic unit tests exercising truncated, malformed, and boundary protocol frames (`proto-bacnet::fuzz_support`).
 

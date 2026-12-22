@@ -212,7 +212,7 @@ jobs:
   cargo-deny:
     # Fork pull requests never reach the self-hosted runners (CI-01).
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    name: License and advisory gate
+    name: License gate
     runs-on:
       group: e2e-worker
       labels: [build-only]
@@ -233,8 +233,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-deny
         run: bash .github/scripts/install-cargo-tool.sh cargo-deny
-      - name: Check licenses and advisories
-        run: cargo deny check
+      - name: Check licenses, bans and sources
+        run: cargo deny check licenses bans sources
 
   fuzz-compile:
     # Fork pull requests never reach the self-hosted runners (CI-01).
