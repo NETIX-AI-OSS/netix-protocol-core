@@ -2,9 +2,9 @@
 
 ## What this is
 A Cargo workspace of protocol-adapter library crates (no binaries). `netix-simulator` and
-`netix-republisher` consume them as git dependencies on `main` or a `vX.Y.Z-core` tag, pinning
-only a commit in their own `Cargo.lock`, so a breaking change on `main` breaks their next
-`cargo update`. Adapters parse bytes from untrusted networks, and the
+`netix-republisher` consume them as git dependencies pinned to a `vX.Y.Z-core` tag (the commit
+is recorded in their own `Cargo.lock`), so a breaking change on `main` breaks them at their next
+tag bump. Adapters parse bytes from untrusted networks, and the
 serde types are a JSON wire contract read by agents and UIs.
 
 ## Map
