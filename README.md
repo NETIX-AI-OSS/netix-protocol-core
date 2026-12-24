@@ -34,13 +34,13 @@ agent can ship them as JSON to a UI without protocol-specific code.
 
 ## Consuming these crates
 
-The binary repos depend on the relevant crates by git, pinning the commit in
-their own `Cargo.lock`:
+The binary repos depend on the relevant crates by git, pinning a `vX.Y.Z-core`
+tag (the resolved commit is recorded in their own `Cargo.lock`):
 
 ```toml
 [dependencies]
-sim-core     = { git = "https://github.com/NETIX-AI-OSS/netix-protocol-core", branch = "main" }
-proto-opcua  = { git = "https://github.com/NETIX-AI-OSS/netix-protocol-core", branch = "main", features = ["sim"] }
+sim-core     = { git = "https://github.com/NETIX-AI-OSS/netix-protocol-core", tag = "v0.1.8-core" }
+proto-opcua  = { git = "https://github.com/NETIX-AI-OSS/netix-protocol-core", tag = "v0.1.8-core", features = ["sim"] }
 ```
 
 The republisher additionally re-applies the patched `bacnet-transport` (see
