@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/proto-api", "crates/sim-core", "crates/proto-bacnet", "crates/proto-modbus", "crates/proto-opcua", "crates/republish-core"]
+members = ["crates/proto-api", "crates/sim-core", "crates/proto-bacnet", "crates/proto-modbus", "crates/proto-obix", "crates/proto-opcua", "crates/republish-core"]
 exclude = ["crates/proto-bacnet/fuzz"]
 
 # Patched bacnet-transport for explicit interface binding and ephemeral-port broadcast.
@@ -40,6 +40,7 @@ sim-core = { path = "crates/sim-core" }
 republish-core = { path = "crates/republish-core", default-features = false }
 proto-bacnet = { path = "crates/proto-bacnet" }
 proto-modbus = { path = "crates/proto-modbus" }
+proto-obix = { path = "crates/proto-obix" }
 proto-opcua = { path = "crates/proto-opcua" }
 
 # Line tables keep file:line in backtraces and panics; full DWARF was most of target/ (and of every CI cache).

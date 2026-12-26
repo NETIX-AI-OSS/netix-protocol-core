@@ -95,6 +95,7 @@ jobs:
         run: |
           cargo check --locked -p proto-bacnet --features republish
           cargo check --locked -p proto-modbus --features republish
+          cargo check --locked -p proto-obix --features republish
           cargo check --locked -p proto-opcua --features republish
 
   feature-matrix:
@@ -109,7 +110,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        package: [proto-bacnet, proto-modbus, proto-opcua]
+        package: [proto-bacnet, proto-modbus, proto-obix, proto-opcua]
     steps:
       - name: Install container build tools
         run: apt-get update && apt-get install -y --no-install-recommends cmake perl pkg-config
@@ -206,6 +207,7 @@ jobs:
         run: |
           cargo test --locked -p proto-bacnet --features sim,republish --test republish_loopback
           cargo test --locked -p proto-modbus --features sim,republish --test republish_loopback
+          cargo test --locked -p proto-obix --features sim,republish --test republish_loopback
           cargo test --locked -p proto-opcua --features sim,republish --test republish_loopback
           cargo test --locked -p proto-opcua --features sim,republish --test secured_loopback
 

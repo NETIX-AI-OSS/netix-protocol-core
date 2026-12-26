@@ -40,6 +40,7 @@ allow = [
     # Permissive / public-domain licenses on transitive dependencies.
     "BSL-1.0",  # Boost (e.g. ryu, xml-rs deps)
     "CC0-1.0",  # public domain (e.g. notify/tiny-keccak deps)
+    "CDLA-Permissive-2.0", # webpki-roots (via reqwest rustls-tls)
     "NCSA",     # University of Illinois/NCSA (libfuzzer-sys)
 ]
 
