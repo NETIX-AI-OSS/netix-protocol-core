@@ -63,7 +63,7 @@ impl fmt::Debug for ObixConfig {
     }
 }
 
-fn redact_url(u: &Url) -> String {
+pub(crate) fn redact_url(u: &Url) -> String {
     if u.password().is_none() && u.username().is_empty() {
         return u.to_string();
     }
@@ -335,6 +335,13 @@ impl ObixClient {
         if let Some(proxy_url) = &cfg.proxy {
             let proxy = Proxy::all(proxy_url)?;
             builder = builder.proxy(proxy);
+        }
+
+        // `reqwest` with `rustls-tls-webpki-roots-no-provider` panics if no process-level
+        // `CryptoProvider` is installed yet; `ClientConfig::builder()` installs the single
+        // unambiguous compiled-in provider (e.g. `aws-lc-rs` or `ring`) if none is set.
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
+            let _ = rustls::ClientConfig::builder();
         }
 
         let http = builder.build()?;

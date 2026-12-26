@@ -1,6 +1,7 @@
 //! oBIX 1.1 republisher adapter: lobby/about discovery, address-space browse, and batch/per-point polling.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context as _, Result};
@@ -12,7 +13,7 @@ use republish_core::model::{
 use republish_core::RepublishProtocol;
 use url::Url;
 
-use crate::client::{href_key, path_of, rel, with_slash, ObixClient, ObixConfig};
+use crate::client::{href_key, path_of, redact_url, rel, with_slash, ObixClient, ObixConfig};
 use crate::error::err_to_error;
 use crate::model::{range_of, status_value_of, unit_text, value_of};
 use crate::types::{About, DataType, DiscoveredNode, NodeKind, ObixValue};
@@ -31,7 +32,7 @@ pub fn republish_factory() -> Box<dyn RepublishProtocol> {
     })
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct ConnParams {
     url: Url,
     username: Option<String>,
@@ -43,6 +44,23 @@ struct ConnParams {
     discover_depth: usize,
     browse_depth: usize,
     browse_limit: usize,
+}
+
+impl fmt::Debug for ConnParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnParams")
+            .field("url", &redact_url(&self.url))
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("insecure_tls", &self.insecure_tls)
+            .field("timeout", &self.timeout)
+            .field("watch", &self.watch)
+            .field("batch", &self.batch)
+            .field("discover_depth", &self.discover_depth)
+            .field("browse_depth", &self.browse_depth)
+            .field("browse_limit", &self.browse_limit)
+            .finish()
+    }
 }
 
 fn conn_str(conn: &Addressing, key: &str) -> Option<String> {
@@ -675,6 +693,9 @@ mod tests {
         assert!(clamped.insecure_tls);
         assert_eq!(clamped.username.as_deref(), Some("op"));
         assert_eq!(clamped.password.as_deref(), Some("pw"));
+        let debug_str = format!("{clamped:?}");
+        assert!(!debug_str.contains("pw"));
+        assert!(debug_str.contains("[REDACTED]"));
     }
 
     #[test]
