@@ -23,7 +23,7 @@ use proto_api::{Addressing, Capabilities};
 use republish_core::addressing::{get_non_blank_str, get_u32, get_u64};
 use republish_core::model::{
     now_millis, BrowseOutcome, DiscoverOutcome, DiscoveredDevice, DiscoveredPoint, PointConfig,
-    PointFailure, PointSample, PollOutcome, RefreshOutcome,
+    PointFailure, PointSample, PollOutcome, RefreshOutcome, TelemetryValue,
 };
 use republish_core::network::{ipv4_interfaces, NetworkInterface};
 use republish_core::RepublishProtocol;
@@ -478,6 +478,7 @@ async fn scan_objects(
         });
     }
 
+    // Same order as the values unpacked for each object below.
     let metadata_props = [
         PropertyIdentifier::OBJECT_NAME,
         PropertyIdentifier::DESCRIPTION,
@@ -503,7 +504,7 @@ async fn scan_objects(
             })
             .collect::<Vec<_>>();
 
-        match client
+        let batch = match client
             .read_property_multiple_from_device(device_instance, specs)
             .await
         {
@@ -518,98 +519,59 @@ async fn scan_objects(
                         }
                     }
                 }
-                for entry in chunk {
-                    let props = by_object.get(&entry.object_identifier);
-                    let name = props
-                        .and_then(|p| p.get(&PropertyIdentifier::OBJECT_NAME))
-                        .and_then(|v| decode_scalar_value(v).ok())
-                        .map(|v| v.to_string())
-                        .filter(|v| !v.trim().is_empty());
-                    let description = props
-                        .and_then(|p| p.get(&PropertyIdentifier::DESCRIPTION))
-                        .and_then(|v| decode_scalar_value(v).ok())
-                        .map(|v| v.to_string())
-                        .filter(|v| !v.trim().is_empty());
-                    let units = props
-                        .and_then(|p| p.get(&PropertyIdentifier::UNITS))
-                        .and_then(|v| decode_scalar_value(v).ok())
-                        .map(|v| v.to_string())
-                        .filter(|v| !v.trim().is_empty());
-                    let present = props
-                        .and_then(|p| p.get(&PropertyIdentifier::PRESENT_VALUE))
-                        .and_then(|v| decode_scalar_value(v).ok());
-                    points.push(discovered_point_from_object(
-                        dev_key,
-                        device_instance,
-                        entry.object_type,
-                        entry.object_instance,
-                        ScannedMetadata {
-                            name,
-                            description,
-                            units,
-                            present,
-                        },
-                    ));
-                }
+                Some(by_object)
             }
             Err(error) => {
                 warnings.push(format!(
                     "RPM failed for device {device_instance} browse chunk; used fallback: {error:#}"
                 ));
-                for entry in chunk {
-                    let object_identifier = entry.object_identifier;
-                    let name = read_scalar(
-                        client,
-                        device_instance,
-                        object_identifier,
-                        PropertyIdentifier::OBJECT_NAME,
-                    )
-                    .await
-                    .map(|v| v.to_string())
-                    .filter(|v| !v.trim().is_empty());
-                    let description = read_scalar(
-                        client,
-                        device_instance,
-                        object_identifier,
-                        PropertyIdentifier::DESCRIPTION,
-                    )
-                    .await
-                    .map(|v| v.to_string())
-                    .filter(|v| !v.trim().is_empty());
-                    let units = read_scalar(
-                        client,
-                        device_instance,
-                        object_identifier,
-                        PropertyIdentifier::UNITS,
-                    )
-                    .await
-                    .map(|v| v.to_string())
-                    .filter(|v| !v.trim().is_empty());
-                    let present = read_scalar(
-                        client,
-                        device_instance,
-                        object_identifier,
-                        PropertyIdentifier::PRESENT_VALUE,
-                    )
-                    .await;
-                    points.push(discovered_point_from_object(
-                        dev_key,
-                        device_instance,
-                        entry.object_type,
-                        entry.object_instance,
-                        ScannedMetadata {
-                            name,
-                            description,
-                            units,
-                            present,
-                        },
-                    ));
-                }
+                None
             }
+        };
+
+        for entry in chunk {
+            let [name, description, units, present] = match &batch {
+                Some(by_object) => {
+                    let props = by_object.get(&entry.object_identifier);
+                    metadata_props.map(|property| {
+                        props
+                            .and_then(|p| p.get(&property))
+                            .and_then(|v| decode_scalar_value(v).ok())
+                    })
+                }
+                None => {
+                    let mut values: [Option<TelemetryValue>; 4] = Default::default();
+                    for (value, property) in values.iter_mut().zip(metadata_props) {
+                        *value =
+                            read_scalar(client, device_instance, entry.object_identifier, property)
+                                .await;
+                    }
+                    values
+                }
+            };
+            points.push(discovered_point_from_object(
+                dev_key,
+                device_instance,
+                entry.object_type,
+                entry.object_instance,
+                ScannedMetadata {
+                    name: text(name),
+                    description: text(description),
+                    units: text(units),
+                    present,
+                },
+            ));
         }
     }
 
     Ok(BrowseOutcome { points, warnings })
+}
+
+/// A metadata value as text, with a blank treated as absent.
+fn text(value: Option<TelemetryValue>) -> Option<String> {
+    value
+        .map(|v| v.to_string())
+        .filter(|v| !v.trim().is_empty())
 }
 
 fn object_list_truncation_warning(count: usize) -> Option<String> {
@@ -622,7 +584,7 @@ struct ScannedMetadata {
     name: Option<String>,
     description: Option<String>,
     units: Option<String>,
-    present: Option<republish_core::TelemetryValue>,
+    present: Option<TelemetryValue>,
 }
 
 fn discovered_point_from_object(
@@ -665,7 +627,7 @@ pub(crate) async fn read_scalar(
     device_instance: u32,
     object_identifier: ObjectIdentifier,
     property_identifier: PropertyIdentifier,
-) -> Option<republish_core::TelemetryValue> {
+) -> Option<TelemetryValue> {
     client
         .read_property_from_device(
             device_instance,
@@ -762,7 +724,7 @@ pub(crate) async fn poll_with_client(
     })
 }
 
-fn sample(point: &PointConfig, value: republish_core::TelemetryValue) -> PointSample {
+fn sample(point: &PointConfig, value: TelemetryValue) -> PointSample {
     PointSample {
         point: point.clone(),
         value,
