@@ -150,7 +150,7 @@ fn parse_conn(conn: &Addressing, interfaces: &[NetworkInterface]) -> ConnCfg {
         .and_then(|s| s.parse::<Ipv4Addr>().ok())
         .or_else(|| interfaces.first().map(|i| i.addr))
         .unwrap_or(Ipv4Addr::UNSPECIFIED);
-    let port = get_u64(conn, "port").unwrap_or(0) as u16;
+    let port = get_u64(conn, "port").unwrap_or(0).min(u16::MAX as u64) as u16;
     let broadcast = get_non_blank_str(conn, "broadcast_address")
         .and_then(|s| s.parse::<Ipv4Addr>().ok())
         .unwrap_or(Ipv4Addr::BROADCAST);
@@ -158,8 +158,12 @@ fn parse_conn(conn: &Addressing, interfaces: &[NetworkInterface]) -> ConnCfg {
         .and_then(|s| s.parse::<Ipv4Addr>().ok())
         .map(|address| BbmdCfg {
             address,
-            port: get_u64(conn, "bbmd_port").unwrap_or(47808) as u16,
-            ttl_secs: get_u64(conn, "bbmd_ttl_secs").unwrap_or(300) as u16,
+            port: get_u64(conn, "bbmd_port")
+                .unwrap_or(47808)
+                .min(u16::MAX as u64) as u16,
+            ttl_secs: get_u64(conn, "bbmd_ttl_secs")
+                .unwrap_or(300)
+                .min(u16::MAX as u64) as u16,
         });
     let bind_failure_policy = match get_non_blank_str(conn, "bind_failure_policy")
         .unwrap_or_else(|| "skip".into())
@@ -650,11 +654,13 @@ struct PollRequest {
 impl PollRequest {
     fn from_point(point: PointConfig) -> Result<Self> {
         let device_instance = get_u32(&point.addressing, "device_instance")
-            .ok_or_else(|| anyhow!("missing device_instance"))?;
+            .ok_or_else(|| anyhow!("missing or invalid device_instance"))?;
         let type_text = get_non_blank_str(&point.addressing, "object_type").unwrap_or_default();
         let object_type = object_type_from_text(&type_text)
             .ok_or_else(|| anyhow!("unknown object type '{type_text}'"))?;
-        let object_instance = get_u32(&point.addressing, "object_instance").unwrap_or(0);
+        let object_instance =
+            u32::try_from(get_u64(&point.addressing, "object_instance").unwrap_or(0))
+                .context("invalid object_instance")?;
         let prop_text = get_non_blank_str(&point.addressing, "property")
             .unwrap_or_else(|| "present_value".into());
         let property_identifier = property_identifier_from_text(&prop_text)
@@ -807,6 +813,57 @@ async fn read_group_individual(
         }
     }
     (samples, failures)
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn map(entries: &[(&str, serde_json::Value)]) -> Addressing {
+        entries
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn parse_conn_clamps_numbers_above_u16() {
+        let cfg = parse_conn(
+            &map(&[
+                ("port", json!(65536 + 47808)),
+                ("bbmd_address", json!("192.0.2.1")),
+                ("bbmd_port", json!(65536 + 47808)),
+                ("bbmd_ttl_secs", json!(65536)),
+            ]),
+            &[],
+        );
+        let bbmd = cfg.bbmd.unwrap();
+        assert_eq!(
+            (cfg.port, bbmd.port, bbmd.ttl_secs),
+            (u16::MAX, u16::MAX, u16::MAX)
+        );
+    }
+
+    #[test]
+    fn poll_request_rejects_instances_above_u32() {
+        let request = |device: serde_json::Value, object: serde_json::Value| {
+            PollRequest::from_point(PointConfig {
+                addressing: map(&[
+                    ("device_instance", device),
+                    ("object_type", json!("analog-input")),
+                    ("object_instance", object),
+                ]),
+                ..PointConfig::default()
+            })
+        };
+        let above = u64::from(u32::MAX) + 6;
+        assert!(request(json!(5), json!(5)).is_ok());
+        for value in [json!(above), json!(above.to_string())] {
+            assert!(request(value.clone(), json!(5)).is_err(), "device {value}");
+            assert!(request(json!(5), value.clone()).is_err(), "object {value}");
+        }
+    }
 }
 
 #[cfg(test)]

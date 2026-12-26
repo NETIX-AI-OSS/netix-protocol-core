@@ -23,13 +23,9 @@ pub fn get_u64(map: &Addressing, key: &str) -> Option<u64> {
     }
 }
 
-/// Like [`get_u64`] for `u32`: a JSON number above `u32::MAX` keeps its low 32 bits, while such a number given as text is `None`.
+/// Like [`get_u64`] for `u32`; a number above `u32::MAX` is `None`, so it can never wrap to another valid instance.
 pub fn get_u32(map: &Addressing, key: &str) -> Option<u32> {
-    match map.get(key)? {
-        serde_json::Value::Number(n) => n.as_u64().map(|v| v as u32),
-        serde_json::Value::String(s) => s.trim().parse().ok(),
-        _ => None,
-    }
+    get_u64(map, key).and_then(|value| u32::try_from(value).ok())
 }
 
 #[cfg(test)]
@@ -74,18 +70,24 @@ mod tests {
         ] {
             let map = map(value);
             assert_eq!(get_u64(&map, "key"), expected, "{map:?}");
-            assert_eq!(get_u32(&map, "key"), expected.map(|v| v as u32), "{map:?}");
+            assert_eq!(
+                get_u32(&map, "key"),
+                expected.and_then(|v| u32::try_from(v).ok()),
+                "{map:?}"
+            );
         }
         assert_eq!(get_u64(&Addressing::new(), "key"), None);
         assert_eq!(get_u32(&Addressing::new(), "key"), None);
     }
 
     #[test]
-    fn numbers_above_u32_truncate_as_numbers_and_fail_as_text() {
+    fn numbers_above_u32_are_rejected_as_numbers_and_as_text() {
         let above = u64::from(u32::MAX) + 6;
         assert_eq!(get_u64(&map(json!(above)), "key"), Some(above));
         assert_eq!(get_u64(&map(json!(above.to_string())), "key"), Some(above));
-        assert_eq!(get_u32(&map(json!(above)), "key"), Some(5));
-        assert_eq!(get_u32(&map(json!(above.to_string())), "key"), None);
+        assert_eq!(get_u32(&map(json!(u32::MAX)), "key"), Some(u32::MAX));
+        for value in [json!(above), json!(above.to_string())] {
+            assert_eq!(get_u32(&map(value), "key"), None);
+        }
     }
 }

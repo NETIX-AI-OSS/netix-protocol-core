@@ -57,8 +57,8 @@ struct ConnParams {
 
 fn parse_conn(conn: &Addressing) -> Result<ConnParams> {
     let host = get_non_blank_str(conn, "host").ok_or_else(|| anyhow!("Modbus host is required"))?;
-    let port = get_u64(conn, "port").unwrap_or(502) as u16;
-    let unit = get_u64(conn, "unit_id").unwrap_or(1) as u8;
+    let port = get_u64(conn, "port").unwrap_or(502).min(u16::MAX as u64) as u16;
+    let unit = get_u64(conn, "unit_id").unwrap_or(1).min(u8::MAX as u64) as u8;
     let timeout_ms = get_u64(conn, "timeout_ms").unwrap_or(1000);
     Ok(ConnParams {
         host: host.trim().to_string(),
@@ -68,7 +68,7 @@ fn parse_conn(conn: &Addressing) -> Result<ConnParams> {
         scan_concurrency: get_u64(conn, "scan_concurrency").unwrap_or(32).max(1) as usize,
         max_hosts: get_u64(conn, "max_hosts")
             .unwrap_or(scan::DEFAULT_MAX_HOSTS as u64)
-            .max(1) as u32,
+            .clamp(1, u32::MAX as u64) as u32,
         browse_start: get_u64(conn, "browse_start")
             .unwrap_or(DEFAULT_BROWSE_START as u64)
             .min(u16::MAX as u64) as u16,
@@ -364,13 +364,18 @@ fn push_register_point(
     });
 }
 
+fn register_address(addressing: &Addressing) -> Result<u16> {
+    let address = get_u64(addressing, "address").unwrap_or(0);
+    u16::try_from(address).with_context(|| format!("register address {address} is above 65535"))
+}
+
 async fn read_point(
     ctx: &mut Context,
     params: &ConnParams,
     point: &PointConfig,
 ) -> Result<TelemetryValue> {
     let table = get_str(&point.addressing, "table").unwrap_or_else(|| "holding".into());
-    let address = get_u64(&point.addressing, "address").unwrap_or(0) as u16;
+    let address = register_address(&point.addressing)?;
     let datatype = get_str(&point.addressing, "datatype").unwrap_or_else(|| "u16".into());
     let word_order = get_str(&point.addressing, "word_order").unwrap_or_else(|| "big".into());
     let scale = get_str(&point.addressing, "scale")
@@ -449,6 +454,40 @@ fn decode(regs: &[u16], datatype: &str, word_order: &str) -> Result<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_conn_clamps_numbers_above_their_type() {
+        let above = u64::from(u32::MAX) + 6;
+        let conn = [
+            "port",
+            "unit_id",
+            "max_hosts",
+            "browse_start",
+            "browse_count",
+        ]
+        .map(|key| (key.to_string(), json!(above)))
+        .into_iter()
+        .chain([("host".to_string(), json!("192.0.2.1"))])
+        .collect();
+        let params = parse_conn(&conn).unwrap();
+        assert_eq!((params.port, params.unit), (u16::MAX, u8::MAX));
+        assert_eq!(params.max_hosts, u32::MAX);
+        assert_eq!(
+            (params.browse_start, params.browse_count),
+            (u16::MAX, u16::MAX)
+        );
+    }
+
+    #[test]
+    fn register_address_rejects_values_above_u16() {
+        let address = |value| register_address(&Addressing::from([("address".to_string(), value)]));
+        assert_eq!(address(json!(65535)).unwrap(), 65535);
+        assert_eq!(address(json!("7")).unwrap(), 7);
+        assert!(address(json!(65536)).is_err());
+        assert!(address(json!("65536")).is_err());
+        assert_eq!(register_address(&Addressing::new()).unwrap(), 0);
+    }
 
     #[test]
     fn decode_handles_all_datatypes_word_orders_and_errors() {
