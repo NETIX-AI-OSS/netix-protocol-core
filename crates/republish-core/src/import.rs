@@ -1,4 +1,4 @@
-//! Merges browsed/discovered points into the configured point list, keyed by [`PointIdentity`] (device key + addressing).
+//! Merges browsed/discovered points into the configured point list, keyed by [`PointIdentity`] (addressing only).
 
 use std::collections::HashMap;
 

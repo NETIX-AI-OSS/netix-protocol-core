@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use proto_api::Addressing;
 
-use crate::model::{default_true, PointConfig};
+use crate::model::PointConfig;
 use crate::topic::{telemetry_topic, validate_publish_topic};
 
 const CONFIG_FILE_NAME: &str = "config.toml";
@@ -31,7 +31,7 @@ pub struct AppConfig {
     /// Run-from-discovery: when `true` and no points are enabled, the republisher discovers/browses/polls the set in memory instead of failing loud (see [`crate::worker::spawn_republisher`]).
     #[serde(default)]
     pub discover_on_start: bool,
-    /// Provenance marker for a simulator-emitted config, absent for hand-written ones; lets a loader detect stale-address drift via [`AppConfig::check_sim_config_drift`].
+    /// Provenance marker for a simulator-emitted config, absent for hand-written ones; stored only, nothing compares it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sim_config_checksum: Option<String>,
     #[serde(default)]
@@ -39,48 +39,30 @@ pub struct AppConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct MqttConfig {
-    #[serde(default = "default_mqtt_host")]
     pub host: String,
-    #[serde(default = "default_mqtt_port")]
     pub port: u16,
-    #[serde(default = "default_true")]
     pub use_tls: bool,
-    #[serde(default = "default_client_id")]
     pub client_id: String,
-    #[serde(default = "default_topic_prefix")]
     pub topic_prefix: String,
-    #[serde(default = "default_health_topic")]
     pub health_topic: String,
-    #[serde(default)]
     pub username: Option<String>,
-    #[serde(default)]
     pub password: Option<String>,
     /// Name of an env var holding the MQTT password; when set, env wins at load time and the secret itself is never written to the config file.
-    #[serde(default)]
     pub password_env: Option<String>,
-    #[serde(default)]
     pub ca_cert_path: Option<String>,
-    #[serde(default)]
     pub client_cert_path: Option<String>,
-    #[serde(default)]
     pub client_key_path: Option<String>,
-    #[serde(default)]
     pub client_key_passphrase: Option<String>,
-    #[serde(default)]
     pub remember_secrets: bool,
-    #[serde(default)]
     pub retain: bool,
-    #[serde(default = "default_keep_alive_secs")]
     pub keep_alive_secs: u64,
-    /// How telemetry is serialised onto MQTT (default: bare scalar per point).
-    #[serde(default)]
+    /// How telemetry is serialised onto MQTT (default: one Netix envelope per device).
     pub payload_format: PayloadFormat,
     /// Topic prefix for `netix_envelope` publishes; the leading slash is preserved so it matches a subscription on `/Netix/Sim/Device/#`.
-    #[serde(default = "default_device_topic_prefix")]
     pub device_topic_prefix: String,
     /// Start republishing automatically on launch (no manual "Start" click).
-    #[serde(default)]
     pub autostart: bool,
 }
 
@@ -141,8 +123,8 @@ impl UiTheme {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct UiPreferences {
-    #[serde(default = "default_ui_theme")]
     pub theme: UiTheme,
 }
 
@@ -189,28 +171,6 @@ impl AppConfig {
             }
         }
         self.version = CURRENT_CONFIG_VERSION;
-    }
-
-    /// The stored simulator-config provenance checksum, if this config was emitted by the simulator.
-    pub fn sim_config_checksum(&self) -> Option<&str> {
-        self.sim_config_checksum.as_deref()
-    }
-
-    /// Compares the stored provenance checksum against `current_checksum`, logging and returning a warning on mismatch; `None` (non-fatal) when unstored or matching.
-    pub fn check_sim_config_drift(&self, current_checksum: &str) -> Option<String> {
-        let stored = self.sim_config_checksum.as_deref()?;
-        if stored == current_checksum {
-            return None;
-        }
-        let message = format!(
-            "Simulator config drift: this republisher config was emitted from a \
-             simulator config with checksum {stored}, but the current simulator \
-             config hashes to {current_checksum}. The republisher may be polling \
-             stale addresses, regenerate the config (simulator \
-             --emit-republisher-config) so BACnet addresses stay in sync."
-        );
-        log::warn!("{message}");
-        Some(message)
     }
 
     pub fn sanitized_for_save(&self) -> Self {
@@ -312,12 +272,12 @@ pub fn plaintext_secret_warning(mqtt: &MqttConfig) -> Option<String> {
 impl Default for MqttConfig {
     fn default() -> Self {
         Self {
-            host: default_mqtt_host(),
-            port: default_mqtt_port(),
+            host: "localhost".to_string(),
+            port: crate::defaults::MQTT_PORT,
             use_tls: crate::defaults::USE_TLS,
-            client_id: default_client_id(),
-            topic_prefix: default_topic_prefix(),
-            health_topic: default_health_topic(),
+            client_id: crate::defaults::generate_client_id(),
+            topic_prefix: "Netix/Site".to_string(),
+            health_topic: "Netix/Site/_health/republisher".to_string(),
             username: None,
             password: None,
             password_env: None,
@@ -327,9 +287,9 @@ impl Default for MqttConfig {
             client_key_passphrase: None,
             remember_secrets: false,
             retain: false,
-            keep_alive_secs: default_keep_alive_secs(),
+            keep_alive_secs: crate::defaults::KEEP_ALIVE_SECS,
             payload_format: crate::defaults::PAYLOAD_FORMAT,
-            device_topic_prefix: default_device_topic_prefix(),
+            device_topic_prefix: crate::defaults::DEVICE_TOPIC_PREFIX.to_string(),
             autostart: crate::defaults::AUTOSTART,
         }
     }
@@ -338,7 +298,7 @@ impl Default for MqttConfig {
 impl Default for UiPreferences {
     fn default() -> Self {
         Self {
-            theme: default_ui_theme(),
+            theme: UiTheme::Auto,
         }
     }
 }
@@ -417,38 +377,6 @@ pub fn save_to_path(path: &Path, config: &AppConfig) -> Result<()> {
 
 fn current_version() -> u32 {
     CURRENT_CONFIG_VERSION
-}
-
-fn default_mqtt_host() -> String {
-    "localhost".to_string()
-}
-
-fn default_mqtt_port() -> u16 {
-    crate::defaults::MQTT_PORT
-}
-
-fn default_client_id() -> String {
-    crate::defaults::generate_client_id()
-}
-
-fn default_topic_prefix() -> String {
-    "Netix/Site".to_string()
-}
-
-fn default_health_topic() -> String {
-    "Netix/Site/_health/republisher".to_string()
-}
-
-fn default_device_topic_prefix() -> String {
-    crate::defaults::DEVICE_TOPIC_PREFIX.to_string()
-}
-
-fn default_keep_alive_secs() -> u64 {
-    crate::defaults::KEEP_ALIVE_SECS
-}
-
-fn default_ui_theme() -> UiTheme {
-    UiTheme::Auto
 }
 
 #[cfg(test)]
@@ -669,11 +597,9 @@ mod tests {
     }
 
     #[test]
-    fn sim_config_checksum_round_trips_and_detects_drift() {
-        // No provenance stored -> nothing to drift from, never warns.
-        let plain = AppConfig::default();
-        assert_eq!(plain.sim_config_checksum(), None);
-        assert_eq!(plain.check_sim_config_drift("anything"), None);
+    fn sim_config_checksum_round_trips() {
+        // Hand-written configs carry no checksum.
+        assert_eq!(AppConfig::default().sim_config_checksum, None);
 
         // Stored checksum survives a save/load round-trip.
         let temp = tempfile::tempdir().unwrap();
@@ -689,17 +615,7 @@ mod tests {
             "emitted toml must carry the provenance checksum, got:\n{raw}"
         );
         let loaded = load_from_path(&path).unwrap();
-        assert_eq!(loaded.sim_config_checksum(), Some("abc123"));
-
-        // Matching checksum -> no drift, no warning message.
-        assert_eq!(loaded.check_sim_config_drift("abc123"), None);
-        // A different current checksum -> drift is detected and reported.
-        let warning = loaded
-            .check_sim_config_drift("def456")
-            .expect("mismatching checksum must be flagged as drift");
-        assert!(warning.contains("drift"));
-        assert!(warning.contains("abc123"));
-        assert!(warning.contains("def456"));
+        assert_eq!(loaded.sim_config_checksum.as_deref(), Some("abc123"));
     }
 
     #[test]
@@ -891,6 +807,58 @@ mod tests {
         assert_eq!(loaded.version, CURRENT_CONFIG_VERSION);
         // Env indirection wins over the stale on-disk password at load time.
         assert_eq!(loaded.mqtt.password.as_deref(), Some("loaded-from-env"));
+    }
+
+    #[test]
+    fn missing_fields_load_as_the_struct_defaults() {
+        let parse = |raw: &str| toml::from_str::<AppConfig>(raw).unwrap();
+
+        // Every field is absent; the generated client id is unique per load.
+        let empty = parse("[mqtt]\n");
+        assert!(empty
+            .mqtt
+            .client_id
+            .starts_with(crate::defaults::CLIENT_ID_PREFIX));
+        let expected = MqttConfig {
+            client_id: empty.mqtt.client_id.clone(),
+            ..MqttConfig::default()
+        };
+        assert_eq!(empty.mqtt, expected);
+        assert_eq!(empty.ui, UiPreferences::default());
+        assert_eq!(parse("[mqtt]\n[ui]\n").ui, UiPreferences::default());
+
+        // Literal values, so a changed default cannot pass by changing both sides.
+        assert_eq!(expected.host, "localhost");
+        assert_eq!(expected.port, 8883);
+        assert!(expected.use_tls);
+        assert_eq!(expected.topic_prefix, "Netix/Site");
+        assert_eq!(expected.health_topic, "Netix/Site/_health/republisher");
+        assert_eq!(expected.keep_alive_secs, 30);
+        assert_eq!(expected.payload_format, PayloadFormat::NetixEnvelope);
+        assert_eq!(expected.device_topic_prefix, "/Netix/Sim/Device");
+        assert!(!expected.autostart);
+        assert_eq!(UiPreferences::default().theme, UiTheme::Auto);
+
+        // An older file with a few fields keeps them and fills in the rest.
+        let partial = parse(
+            "version = 1\n[mqtt]\nhost = \"broker.example\"\nport = 1883\nuse_tls = false\nclient_id = \"kept\"\n",
+        );
+        assert_eq!(
+            partial.mqtt,
+            MqttConfig {
+                host: "broker.example".into(),
+                port: 1883,
+                use_tls: false,
+                client_id: "kept".into(),
+                ..MqttConfig::default()
+            }
+        );
+    }
+
+    #[test]
+    fn missing_mqtt_table_is_an_error() {
+        let err = toml::from_str::<AppConfig>("version = 2\n").unwrap_err();
+        assert!(err.to_string().contains("missing field `mqtt`"), "{err}");
     }
 
     #[test]
