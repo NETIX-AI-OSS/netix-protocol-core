@@ -142,49 +142,13 @@ pub fn build_modbus_map(devices: &[SimulatedDevice]) -> ModbusMap {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sim_core::config::{
-        AssetInstanceSpec, AssetTemplate, BuildingConfig, IdPolicy, SeasonalityConfig,
-        SimulatorConfig, TemplatePointSpec, WeeklySchedule,
-    };
+    use sim_core::config::TemplatePointSpec;
     use sim_core::simulation::profiles::ProfileSpec;
+    use sim_core::test_support::single_device_config;
     use sim_core::Simulation;
-    use std::collections::HashMap;
 
     fn sim_with(points: Vec<TemplatePointSpec>) -> Simulation {
-        let mut templates = HashMap::new();
-        templates.insert(
-            "tpl".to_string(),
-            AssetTemplate {
-                description: String::new(),
-                points,
-            },
-        );
-        let cfg = SimulatorConfig {
-            building: BuildingConfig {
-                name: "T".into(),
-                location: None,
-                timezone: None,
-            },
-            seasonality: SeasonalityConfig {
-                weekly_schedule: WeeklySchedule {
-                    weekday_occupancy: vec![],
-                    weekend_occupancy: vec![],
-                },
-            },
-            id_policy: IdPolicy {
-                device_id_base: 1000,
-                per_template_block: 100,
-            },
-            templates,
-            instances: vec![AssetInstanceSpec {
-                template: "tpl".into(),
-                name_prefix: "DEV".into(),
-                zone: None,
-                count: 1,
-            }],
-            protocols: vec![],
-        };
-        Simulation::new(&cfg).unwrap()
+        Simulation::new(&single_device_config(points)).unwrap()
     }
 
     fn tp(label: &str, ot: &str, profile: ProfileSpec) -> TemplatePointSpec {
