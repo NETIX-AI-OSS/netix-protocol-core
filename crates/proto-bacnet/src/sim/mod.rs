@@ -15,9 +15,8 @@ use bacnet_rs::network::Npdu;
 use bacnet_rs::object::{Device, Segmentation};
 use bacnet_rs::service::{ConfirmedServiceChoice, IAmRequest, UnconfirmedServiceChoice};
 use proto_api::{Addressing, Capabilities};
-use sim_core::{AppLog, AppMetrics, SimProtocol, SimServeContext, Simulation};
+use sim_core::{SimProtocol, SimServeContext};
 use tokio::net::UdpSocket;
-use tokio::sync::Mutex;
 
 use registry::DeviceEntry;
 
@@ -79,7 +78,7 @@ impl SimProtocol for BacnetSimProtocol {
                 _ = ctx.cancel.cancelled() => break,
                 res = socket.recv_from(&mut buf) => match res {
                     Ok((len, src)) => {
-                        handle_datagram(&socket, &buf[..len], src, &ctx.sim, &devices, &ctx.metrics, &ctx.log).await;
+                        handle_datagram(&socket, &buf[..len], src, &devices, &ctx).await;
                     }
                     Err(e) => {
                         // Windows: stale ICMP can surface as WSAECONNRESET.
@@ -95,22 +94,12 @@ impl SimProtocol for BacnetSimProtocol {
     }
 }
 
-fn log_line(app_log: &Option<Arc<AppLog>>, msg: impl Into<String>) {
-    let msg = msg.into();
-    match app_log {
-        Some(log) => log.push(msg),
-        None => log::info!("{msg}"),
-    }
-}
-
 async fn handle_datagram(
     socket: &UdpSocket,
     data: &[u8],
     src: SocketAddr,
-    simulation: &Arc<Mutex<Simulation>>,
     devices: &[DeviceEntry],
-    metrics: &Arc<AppMetrics>,
-    app_log: &Option<Arc<AppLog>>,
+    ctx: &SimServeContext,
 ) {
     let Some(apdu_bytes) = extract_apdu(data) else {
         return;
@@ -123,7 +112,7 @@ async fn handle_datagram(
 
     if apdu::is_unconfirmed_whois(&apdu) {
         if let Apdu::UnconfirmedRequest { service_data, .. } = apdu {
-            handle_whois(service_data, socket, src, simulation, metrics, app_log).await;
+            handle_whois(service_data, socket, src, ctx).await;
         }
         return;
     }
@@ -141,84 +130,77 @@ async fn handle_datagram(
             invoke_id,
             service_choice,
             &service_data,
-            simulation,
             devices,
-            metrics,
-            app_log,
+            ctx,
         )
         .await;
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_confirmed_request(
     socket: &UdpSocket,
     src: SocketAddr,
     invoke_id: u8,
     service_choice: ConfirmedServiceChoice,
     service_data: &[u8],
-    simulation: &Arc<Mutex<Simulation>>,
     devices: &[DeviceEntry],
-    metrics: &Arc<AppMetrics>,
-    app_log: &Option<Arc<AppLog>>,
+    ctx: &SimServeContext,
 ) {
     let client = src.to_string();
-    let sim = simulation.lock().await;
+    let sim = ctx.sim.lock().await;
     let response = match service_choice {
         ConfirmedServiceChoice::ReadProperty => {
-            metrics.record_request("read_property", Some(&client));
+            ctx.metrics.record_request("read_property", Some(&client));
             properties::handle_read_property(service_data, devices, &sim)
                 .map(|ack| apdu::build_complex_ack(invoke_id, service_choice, ack))
         }
         ConfirmedServiceChoice::ReadPropertyMultiple => {
-            metrics.record_request("read_property_multiple", Some(&client));
+            ctx.metrics
+                .record_request("read_property_multiple", Some(&client));
             rpm::handle_read_property_multiple(service_data, devices, &sim)
                 .map(|ack| apdu::build_complex_ack(invoke_id, service_choice, ack))
         }
         _ => {
-            log_line(
-                app_log,
-                format!("Unsupported confirmed service {service_choice:?} from {src}"),
-            );
+            ctx.log_line(format!(
+                "Unsupported confirmed service {service_choice:?} from {src}"
+            ));
             None
         }
     };
     drop(sim);
 
-    let Some(apdu_bytes) = response else {
+    let Some(ack) = response else {
         let error = apdu::build_error_pdu(invoke_id, service_choice, 0, 31);
-        // Option drops non-Send Box<dyn Error> before await; future stays Send.
-        let packet = wrap_unicast_npdu(&error).ok();
-        if let Some(packet) = packet {
-            let _ = socket.send_to(&packet, src).await;
-        }
+        let _ = send_apdu(socket, &error, src).await;
         return;
     };
 
-    let packet = wrap_unicast_npdu(&apdu_bytes).ok();
-    if let Some(packet) = packet {
-        if let Err(e) = socket.send_to(&packet, src).await {
-            log_line(
-                app_log,
-                format!("ERROR: failed to send confirmed ack to {src}: {e}"),
-            );
-        }
+    if let Err(e) = send_apdu(socket, &ack, src).await {
+        ctx.log_line(format!("ERROR: failed to send confirmed ack to {src}: {e}"));
     }
+}
+
+/// Frames `apdu` for BACnet/IP and sends it to `dst`; an APDU that cannot be framed is dropped.
+async fn send_apdu(socket: &UdpSocket, apdu: &[u8], dst: SocketAddr) -> std::io::Result<()> {
+    // Option drops non-Send Box<dyn Error> before await; future stays Send.
+    let packet = wrap_unicast_npdu(apdu).ok();
+    if let Some(packet) = packet {
+        socket.send_to(&packet, dst).await?;
+    }
+    Ok(())
 }
 
 async fn handle_whois(
     service_data: Vec<u8>,
     socket: &UdpSocket,
     src: SocketAddr,
-    simulation: &Arc<Mutex<Simulation>>,
-    metrics: &Arc<AppMetrics>,
-    app_log: &Option<Arc<AppLog>>,
+    ctx: &SimServeContext,
 ) {
-    metrics.record_request("who_is", Some(&src.to_string()));
+    ctx.metrics.record_request("who_is", Some(&src.to_string()));
     let whois = whois_compat::decode_whois(&service_data);
 
     let responses: Vec<(u32, Vec<u8>)> = {
-        let sim = simulation.lock().await;
+        let sim = ctx.sim.lock().await;
         sim.devices
             .iter()
             .filter(|device| whois.matches(device.device_id))
@@ -230,20 +212,16 @@ async fn handle_whois(
             .collect()
     };
 
-    log_line(
-        app_log,
-        format!(
-            "Responding to Who-Is from {src}: {} device(s)",
-            responses.len()
-        ),
-    );
+    ctx.log_line(format!(
+        "Responding to Who-Is from {src}: {} device(s)",
+        responses.len()
+    ));
 
     for (device_id, response) in responses {
         if let Err(e) = socket.send_to(&response, src).await {
-            log_line(
-                app_log,
-                format!("ERROR: failed to send I-Am for device {device_id}: {e}"),
-            );
+            ctx.log_line(format!(
+                "ERROR: failed to send I-Am for device {device_id}: {e}"
+            ));
         }
         tokio::time::sleep(Duration::from_micros(500)).await;
     }
