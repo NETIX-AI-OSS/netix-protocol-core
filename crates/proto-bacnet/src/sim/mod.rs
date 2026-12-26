@@ -33,6 +33,9 @@ pub const MODEL_NAME: &str = "NETIX Simulator";
 /// Maximum APDU length advertised in I-Am/device responses: the BACnet/IP single-segment ceiling (1500 MTU minus Ethernet/IP/UDP/BVLC-NPDU overhead).
 pub const MAX_APDU_LENGTH: u32 = 1476;
 
+/// Segmentation advertised in I-Am/device responses: the server never segments, so clients should chunk ReadPropertyMultiple requests.
+const SEGMENTATION: Segmentation = Segmentation::NoSegmentation;
+
 /// Simulator-side BACnet adapter.
 pub struct BacnetSimProtocol {
     caps: Capabilities,
@@ -283,7 +286,7 @@ fn create_iam_response(device_id: u32, name: &str) -> Result<Vec<u8>, Box<dyn st
     let iam = IAmRequest::new(
         device.identifier,
         MAX_APDU_LENGTH,
-        Segmentation::Both,
+        SEGMENTATION,
         device.vendor_identifier,
     );
 
@@ -360,6 +363,17 @@ mod tests {
         assert_eq!(frame[1], 0x0A);
         let declared_len = ((frame[2] as u16) << 8) | frame[3] as u16;
         assert_eq!(declared_len as usize, frame.len());
+    }
+
+    #[test]
+    fn iam_reports_no_segmentation() {
+        let frame = create_iam_response(1100, "DEV-001").expect("I-Am");
+        let apdu = extract_apdu(&frame).expect("APDU");
+        let iam = IAmRequest::decode(&apdu[2..]).expect("decode");
+        assert_eq!(iam.device_identifier.instance, 1100);
+        assert_eq!(iam.max_apdu_length_accepted, MAX_APDU_LENGTH);
+        // Header (2), object identifier (5) and max APDU (3), then Enumerated 3 = no segmentation.
+        assert_eq!(apdu[10..12], [0x91, 3]);
     }
 }
 

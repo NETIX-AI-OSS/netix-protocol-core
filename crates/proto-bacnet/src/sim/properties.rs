@@ -8,7 +8,7 @@ use sim_core::Simulation;
 
 use crate::sim::registry::{DeviceEntry, PointEntry};
 
-use super::{MAX_APDU_LENGTH, MODEL_NAME, VENDOR_ID, VENDOR_NAME};
+use super::{MAX_APDU_LENGTH, MODEL_NAME, SEGMENTATION, VENDOR_ID, VENDOR_NAME};
 
 /// A lightweight description of a single property read operation.
 pub(crate) struct PropertyRead {
@@ -136,8 +136,9 @@ fn read_device_property(
         PropertyIdentifier::MaxApduLengthAccepted => {
             Some(PropertyValue::Unsigned(MAX_APDU_LENGTH as u64))
         }
-        // 4 = NoSegmentation. Clients should chunk RPMs; the server does not segment.
-        PropertyIdentifier::SegmentationSupported => Some(PropertyValue::Enumerated(4)),
+        PropertyIdentifier::SegmentationSupported => {
+            Some(PropertyValue::Enumerated(SEGMENTATION as u32))
+        }
         _ => None,
     }
 }
@@ -296,7 +297,7 @@ mod tests {
         );
         assert_eq!(
             read(PropertyIdentifier::SegmentationSupported, None),
-            Some(PropertyValue::Enumerated(4))
+            Some(PropertyValue::Enumerated(3))
         );
         assert_eq!(
             read(PropertyIdentifier::ObjectIdentifier, None),
