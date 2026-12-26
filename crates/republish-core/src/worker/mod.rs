@@ -15,6 +15,7 @@ use proto_api::{Addressing, BrowseKind, Capabilities, DiscoveryKind};
 pub use events::{RepublisherLifecycle, WorkerChannel, WorkerEvent, WorkerReceiver, WorkerSender};
 
 use crate::config::{MqttConfig, PayloadFormat};
+use crate::defaults::POLL_INTERVAL_SECS;
 use crate::import::{merge_imported_points, point_from_discovered};
 use crate::log::LogLevel;
 use crate::model::{
@@ -485,7 +486,7 @@ pub fn spawn_scan_all_objects(
                         }
                         let count = outcome.points.len();
                         for point in outcome.points {
-                            imported.push(point_from_discovered(&point, 10));
+                            imported.push(point_from_discovered(&point, POLL_INTERVAL_SECS));
                         }
                         log(
                             &sender,
@@ -621,10 +622,7 @@ pub async fn discover_points(
             Ok(outcome) => {
                 warnings.extend(outcome.warnings);
                 for point in outcome.points {
-                    imported.push(point_from_discovered(
-                        &point,
-                        crate::defaults::POLL_INTERVAL_SECS,
-                    ));
+                    imported.push(point_from_discovered(&point, POLL_INTERVAL_SECS));
                 }
             }
             Err(error) => {
@@ -2112,6 +2110,14 @@ mod tests {
         assert!(events
             .iter()
             .any(|e| matches!(e, WorkerEvent::BulkTagImport(m) if m.added == 2)));
+        // Scanned points poll at the shared default, like discovered ones.
+        assert!(events.iter().any(|e| matches!(
+            e,
+            WorkerEvent::BulkTagImport(m) if m
+                .points
+                .iter()
+                .all(|p| p.poll_interval_secs == POLL_INTERVAL_SECS)
+        )));
         assert!(is_finished(&events, "1 failure(s)"));
         assert!(is_finished(&events, "2 point(s) added"));
     }
