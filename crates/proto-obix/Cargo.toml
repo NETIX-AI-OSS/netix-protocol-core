@@ -1,0 +1,45 @@
+[package]
+name = "proto-obix"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "oBIX 1.1 protocol driver and adapter for the generic simulator and republisher."
+
+[features]
+default = []
+# Simulator-side adapter (HTTP/XML oBIX station).
+sim = ["dep:sim-core", "dep:axum", "dep:tokio", "dep:tokio-util", "dep:anyhow", "dep:async-trait"]
+# Republisher-side adapter (oBIX HTTP client).
+republish = ["dep:republish-core", "dep:anyhow", "dep:async-trait"]
+
+[dependencies]
+proto-api = { workspace = true }
+bitflags = { version = "2", features = ["serde"] }
+jiff = { workspace = true, features = ["serde"] }
+quick-xml = "0.42"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider"] }
+rustls = { version = "0.23", default-features = false }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = "2.0"
+url = { version = "2.5", features = ["serde"] }
+
+anyhow = { workspace = true, optional = true }
+async-trait = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+sim-core = { workspace = true, optional = true }
+republish-core = { workspace = true, optional = true }
+axum = { version = "0.8", optional = true }
+tokio-util = { workspace = true, optional = true }
+
+[dev-dependencies]
+axum = "0.8"
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
+serde_json = { workspace = true }
+sim-core = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+
+[[test]]
+name = "republish_loopback"
+required-features = ["sim", "republish"]

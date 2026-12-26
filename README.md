@@ -18,6 +18,7 @@ crates/
   republish-core     protocol-agnostic republisher: MQTT/TLS, worker; iced GUI behind feature `gui` (default); RepublishProtocol trait + registry
   proto-bacnet       BACnet/IP adapter   (features: sim, republish)   [reference implementation]
   proto-modbus       Modbus TCP adapter  (features: sim, republish)
+  proto-obix         oBIX 1.1 driver & adapter (features: sim, republish)
   proto-opcua        OPC UA adapter      (features: sim, republish)   [uses async-opcua, MPL-2.0]
 ```
 
@@ -52,6 +53,7 @@ The republisher additionally re-applies the patched `bacnet-transport` (see
 cargo test -p proto-api -p sim-core -p republish-core
 cargo test -p proto-bacnet --features sim
 cargo test -p proto-modbus --features sim,republish   # Modbus republisher↔simulator loopback
+cargo test -p proto-obix   --features sim,republish   # oBIX republisher↔simulator loopback
 cargo test -p proto-opcua  --features sim,republish   # OPC UA republisher↔simulator loopback
 ```
 
