@@ -13,7 +13,9 @@ use republish_core::model::{
 use republish_core::RepublishProtocol;
 use url::Url;
 
-use crate::client::{href_key, path_of, redact_url, rel, with_slash, ObixClient, ObixConfig};
+use crate::client::{
+    href_key, path_of, redact_raw_url, redact_url, rel, with_slash, ObixClient, ObixConfig,
+};
 use crate::error::err_to_error;
 use crate::model::{range_of, status_value_of, unit_text, value_of};
 use crate::types::{About, DataType, DiscoveredNode, NodeKind, ObixValue};
@@ -103,7 +105,14 @@ fn conn_bool(conn: &Addressing, key: &str) -> Option<bool> {
 
 fn parse_conn(conn: &Addressing) -> Result<ConnParams> {
     let raw_url = conn_str(conn, "url").ok_or_else(|| anyhow!("oBIX url is required"))?;
-    let url = Url::parse(&raw_url).with_context(|| format!("invalid oBIX url '{raw_url}'"))?;
+    let url = Url::parse(&raw_url)
+        .with_context(|| format!("invalid oBIX url '{}'", redact_raw_url(&raw_url)))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err(anyhow!(
+            "invalid oBIX url '{}': must use http or https with a host",
+            redact_raw_url(&raw_url)
+        ));
+    }
     let timeout_ms = conn_u64(conn, "timeout_ms")
         .unwrap_or(10_000)
         .clamp(100, u32::MAX as u64) as u32;
@@ -232,30 +241,54 @@ fn decode_point_element(el: &El, expected_dt: &str) -> std::result::Result<Telem
         return Err("null point value".to_string());
     }
     if let ObixValue::Str(ref s) = val {
-        if matches!(expected_dt, "real" | "int" | "bool") && el.tag != "str" {
+        if matches!(expected_dt, "real" | "int" | "bool") {
             return coerce_str_for_data_type(s, expected_dt);
         }
     }
     obix_value_to_telemetry(&val).ok_or_else(|| "non-finite or empty oBIX value".to_string())
 }
 
-fn collect_device_nodes<'a>(nodes: &'a [DiscoveredNode], out: &mut Vec<&'a DiscoveredNode>) {
-    for node in nodes {
-        if node.kind == NodeKind::Device {
-            out.push(node);
-        }
-        collect_device_nodes(&node.sub_nodes, out);
+fn push_unique_node<'a>(
+    base_url: &Url,
+    node: &'a DiscoveredNode,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<&'a DiscoveredNode>,
+) {
+    let key = rel(base_url, &node.href)
+        .map(|u| href_key(&u))
+        .unwrap_or_else(|_| node.href.trim_end_matches('/').to_string());
+    if seen.insert(key) {
+        out.push(node);
     }
 }
 
-fn collect_container_fallback<'a>(nodes: &'a [DiscoveredNode], out: &mut Vec<&'a DiscoveredNode>) {
+fn collect_device_nodes<'a>(
+    base_url: &Url,
+    nodes: &'a [DiscoveredNode],
+    seen: &mut HashSet<String>,
+    out: &mut Vec<&'a DiscoveredNode>,
+) {
+    for node in nodes {
+        if node.kind == NodeKind::Device {
+            push_unique_node(base_url, node, seen, out);
+        }
+        collect_device_nodes(base_url, &node.sub_nodes, seen, out);
+    }
+}
+
+fn collect_container_fallback<'a>(
+    base_url: &Url,
+    nodes: &'a [DiscoveredNode],
+    seen: &mut HashSet<String>,
+    out: &mut Vec<&'a DiscoveredNode>,
+) {
     for node in nodes {
         if matches!(node.kind, NodeKind::Station | NodeKind::Folder) {
             let has_direct_points = node.sub_nodes.iter().any(|c| c.kind == NodeKind::Point);
             if has_direct_points {
-                out.push(node);
+                push_unique_node(base_url, node, seen, out);
             } else {
-                collect_container_fallback(&node.sub_nodes, out);
+                collect_container_fallback(base_url, &node.sub_nodes, seen, out);
             }
         }
     }
@@ -336,14 +369,15 @@ impl RepublishProtocol for ObixRepublishProtocol {
         };
 
         let mut device_nodes = Vec::new();
-        collect_device_nodes(&tree, &mut device_nodes);
+        let mut seen_hrefs = HashSet::new();
+        collect_device_nodes(&config_url, &tree, &mut seen_hrefs, &mut device_nodes);
         if device_nodes.is_empty() {
-            collect_container_fallback(&tree, &mut device_nodes);
+            collect_container_fallback(&config_url, &tree, &mut seen_hrefs, &mut device_nodes);
         }
         if device_nodes.is_empty() {
             for node in &tree {
                 if matches!(node.kind, NodeKind::Station | NodeKind::Folder) {
-                    device_nodes.push(node);
+                    push_unique_node(&config_url, node, &mut seen_hrefs, &mut device_nodes);
                 }
             }
         }
@@ -717,5 +751,104 @@ mod tests {
 
         let null_el = parse(r#"<real null="true"/>"#).unwrap().unwrap();
         assert!(decode_point_element(&null_el, "real").is_err());
+    }
+
+    #[test]
+    fn parse_conn_redacts_credentials_in_malformed_urls() {
+        for raw in [
+            "https://user:s3cr3t@host:bad/obix/",
+            "user:s3cr3t@host:bad/obix",
+        ] {
+            let mut conn = Addressing::new();
+            conn.insert("url".into(), serde_json::json!(raw));
+            let err = parse_conn(&conn).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(!msg.contains("s3cr3t"), "leaked password in: {msg}");
+            assert!(!msg.contains("user"), "leaked username in: {msg}");
+            assert!(
+                msg.contains("[REDACTED]"),
+                "missing redaction marker: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_point_element_coerces_str_tags_when_numeric_or_bool_expected() {
+        let int_str = parse(r#"<str val="42"/>"#).unwrap().unwrap();
+        assert_eq!(
+            decode_point_element(&int_str, "int").unwrap(),
+            TelemetryValue::Number(42.0)
+        );
+
+        let real_str = parse(r#"<str val="42.5"/>"#).unwrap().unwrap();
+        assert_eq!(
+            decode_point_element(&real_str, "real").unwrap(),
+            TelemetryValue::Number(42.5)
+        );
+
+        let bool_str = parse(r#"<str val="true"/>"#).unwrap().unwrap();
+        assert_eq!(
+            decode_point_element(&bool_str, "bool").unwrap(),
+            TelemetryValue::Number(1.0)
+        );
+
+        let plain_str = parse(r#"<str val="occupied"/>"#).unwrap().unwrap();
+        assert_eq!(
+            decode_point_element(&plain_str, "str").unwrap(),
+            TelemetryValue::Text("occupied".into())
+        );
+
+        let invalid_str = parse(r#"<str val="abc"/>"#).unwrap().unwrap();
+        assert!(decode_point_element(&invalid_str, "int").is_err());
+        assert!(decode_point_element(&invalid_str, "real").is_err());
+        assert!(decode_point_element(&invalid_str, "bool").is_err());
+    }
+
+    #[test]
+    fn collect_device_nodes_deduplicates_by_canonical_href() {
+        let dev_with_slash = DiscoveredNode {
+            name: "AHU1".into(),
+            href: "/obix/config/AHU1/".into(),
+            kind: NodeKind::Device,
+            data_type: None,
+            writable: false,
+            enabled: true,
+            sub_nodes: Vec::new(),
+        };
+        let dev_without_slash = DiscoveredNode {
+            name: "AHU1".into(),
+            href: "/obix/config/AHU1".into(),
+            kind: NodeKind::Device,
+            data_type: None,
+            writable: false,
+            enabled: true,
+            sub_nodes: Vec::new(),
+        };
+        let tree = vec![
+            DiscoveredNode {
+                name: "FolderA".into(),
+                href: "/obix/config/FolderA/".into(),
+                kind: NodeKind::Folder,
+                data_type: None,
+                writable: false,
+                enabled: true,
+                sub_nodes: vec![dev_with_slash],
+            },
+            DiscoveredNode {
+                name: "FolderB".into(),
+                href: "/obix/config/FolderB/".into(),
+                kind: NodeKind::Folder,
+                data_type: None,
+                writable: false,
+                enabled: true,
+                sub_nodes: vec![dev_without_slash],
+            },
+        ];
+
+        let base_url = Url::parse("https://station/obix/config/").unwrap();
+        let mut seen = HashSet::new();
+        let mut collected = Vec::new();
+        collect_device_nodes(&base_url, &tree, &mut seen, &mut collected);
+        assert_eq!(collected.len(), 1);
     }
 }

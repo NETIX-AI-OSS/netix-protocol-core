@@ -74,6 +74,20 @@ pub(crate) fn redact_url(u: &Url) -> String {
     sanitized.to_string()
 }
 
+pub(crate) fn redact_raw_url(raw: &str) -> String {
+    let (prefix, rest) = match raw.split_once("://") {
+        Some((scheme, after)) => (format!("{scheme}://"), after),
+        None => (String::new(), raw),
+    };
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = rest.get(..auth_end).unwrap_or(rest);
+    let suffix = rest.get(auth_end..).unwrap_or("");
+    match authority.rsplit_once('@') {
+        Some((_, host)) => format!("{prefix}[REDACTED]@{host}{suffix}"),
+        None => raw.to_string(),
+    }
+}
+
 fn redact_proxy_str(raw: &str) -> String {
     match Url::parse(raw) {
         Ok(u) => redact_url(&u),
@@ -164,9 +178,9 @@ impl ObixConfig {
 
 /// Resolve `href` against `base` while pinning the scheme, host, and port to `base`'s origin.
 pub fn rel(base: &Url, href: &str) -> Result<Url> {
-    let mut u = base
-        .join(href.trim())
-        .map_err(|e| ObixError::InvalidUrl(format!("invalid oBIX href '{href}': {e}")))?;
+    let mut u = base.join(href.trim()).map_err(|e| {
+        ObixError::InvalidUrl(format!("invalid oBIX href '{}': {e}", redact_raw_url(href)))
+    })?;
 
     // Strip any embedded userinfo so untrusted hrefs cannot inject credentials.
     let _ = u.set_username("");
@@ -358,7 +372,9 @@ impl ObixClient {
             .redirect(redirect_policy);
 
         if let Some(proxy_url) = &cfg.proxy {
-            let proxy = Proxy::all(proxy_url)?;
+            let proxy = Proxy::all(proxy_url).map_err(|_| {
+                ObixError::InvalidUrl(format!("invalid proxy url '{}'", redact_raw_url(proxy_url)))
+            })?;
             builder = builder.proxy(proxy);
         }
 
@@ -406,7 +422,8 @@ impl ObixClient {
             .unwrap_or(trimmed);
         if after_scheme.contains("//") {
             return Err(ObixError::InvalidUrl(format!(
-                "path '{trimmed}' must not contain double slashes"
+                "path '{}' must not contain double slashes",
+                redact_raw_url(trimmed)
             )));
         }
 
@@ -1499,6 +1516,42 @@ mod tests {
             lobby.alarms.unwrap().as_str(),
             "https://station/obix/alarms/"
         );
+    }
+
+    #[test]
+    fn redact_raw_url_strips_userinfo_in_error_paths() {
+        assert_eq!(
+            redact_raw_url("https://user:s3cr3t@host:bad/obix/"),
+            "https://[REDACTED]@host:bad/obix/"
+        );
+        assert_eq!(
+            redact_raw_url("user:p@ss@host:bad/obix?q=a@b"),
+            "[REDACTED]@host:bad/obix?q=a@b"
+        );
+        assert_eq!(
+            redact_raw_url("https://host:bad/obix/?q=a@b"),
+            "https://host:bad/obix/?q=a@b"
+        );
+
+        let base = Url::parse("https://station/obix/").unwrap();
+        let rel_err = rel(&base, "https://user:s3cr3t@host:bad/obix/")
+            .unwrap_err()
+            .to_string();
+        assert!(!rel_err.contains("s3cr3t"), "{rel_err}");
+        assert!(!rel_err.contains("user"), "{rel_err}");
+        assert!(rel_err.contains("[REDACTED]"), "{rel_err}");
+
+        #[cfg(feature = "aws-lc-rs")]
+        {
+            let client = ObixClient::new(ObixConfig::new(base)).unwrap();
+            let resolve_err = client
+                .resolve("https://user:s3cr3t@host/obix//bad")
+                .unwrap_err()
+                .to_string();
+            assert!(!resolve_err.contains("s3cr3t"), "{resolve_err}");
+            assert!(!resolve_err.contains("user"), "{resolve_err}");
+            assert!(resolve_err.contains("[REDACTED]"), "{resolve_err}");
+        }
     }
 
     #[cfg(feature = "aws-lc-rs")]

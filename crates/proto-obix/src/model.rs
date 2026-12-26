@@ -88,8 +88,7 @@ pub fn display_flags(display: &str) -> Option<PointStatus> {
     let mut status = PointStatus::OK;
     let mut known = false;
     for flag in inner.split(',').map(str::trim).filter(|f| !f.is_empty()) {
-        known = true;
-        status |= match flag {
+        let parsed = match flag {
             "ok" => PointStatus::OK,
             "alarm" => PointStatus::ALARM,
             "fault" => PointStatus::FAULT,
@@ -99,8 +98,10 @@ pub fn display_flags(display: &str) -> Option<PointStatus> {
             "overridden" => PointStatus::OVERRIDDEN,
             "null" => PointStatus::NULL,
             "unackedAlarm" => PointStatus::ALARM | PointStatus::UNACKED_ALARM,
-            _ => PointStatus::OK,
+            _ => continue,
         };
+        known = true;
+        status |= parsed;
     }
     known.then_some(status)
 }
@@ -453,6 +454,7 @@ pub fn alarm_of(el: &El, href: &str) -> RemoteAlarm {
         "message",
         "msgText",
         "alarmText",
+        "msg",
     ];
 
     let mut extra = BTreeMap::new();
@@ -706,7 +708,35 @@ mod tests {
             PointStatus::NULL
         );
         assert_eq!(display_flags("plain"), None);
+        assert_eq!(display_flags("1.0 {custom}"), None);
+        assert_eq!(
+            status_of(&el(r#"<real status="fault" display="1.0 {custom}"/>"#)),
+            PointStatus::FAULT
+        );
+        assert_eq!(display_flags("1.0 {ok}"), Some(PointStatus::OK));
+        assert_eq!(
+            display_flags("1.0 {fault,custom}"),
+            Some(PointStatus::FAULT)
+        );
         assert_eq!(display_text("21.5 °C {ok} @ def"), "21.5 °C");
+    }
+
+    #[test]
+    fn alarm_msg_is_promoted_without_duplicating_extra() {
+        let alarm = alarm_of(
+            &el(r#"<obj is="obix:Alarm">
+                    <ref name="source" href="/obix/config/p/"/>
+                    <str name="msg" val="High temp"/>
+                    <real name="threshold" val="80.5"/>
+                </obj>"#),
+            "/obix/alarms/a2/",
+        );
+        assert_eq!(alarm.message.as_deref(), Some("High temp"));
+        assert!(!alarm.extra.contains_key("msg"));
+        assert_eq!(
+            alarm.extra.get("threshold").and_then(|v| v.as_f64()),
+            Some(80.5)
+        );
     }
 
     #[test]

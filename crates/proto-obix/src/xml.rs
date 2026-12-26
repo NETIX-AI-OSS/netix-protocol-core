@@ -318,10 +318,13 @@ pub fn parse_with_limits(text: &str, limits: &XmlLimits) -> Result<Option<El>> {
                 }
             }
             Event::Text(t) => {
-                if root.is_some() && !t.as_ref().trim().is_empty() {
-                    return Err(ObixError::Xml(
-                        "unexpected trailing text after XML root element".into(),
-                    ));
+                if stack.is_empty() && !t.as_ref().trim().is_empty() {
+                    let msg = if root.is_some() {
+                        "unexpected trailing text after XML root element"
+                    } else {
+                        "unexpected text before XML root element"
+                    };
+                    return Err(ObixError::Xml(msg.into()));
                 }
             }
             Event::Eof => {
@@ -331,10 +334,18 @@ pub fn parse_with_limits(text: &str, limits: &XmlLimits) -> Result<Option<El>> {
                 return Ok(root);
             }
             Event::Comment(_) | Event::Decl(_) | Event::PI(_) => {}
-            Event::CData(_) | Event::DocType(_) | Event::GeneralRef(_) => {
+            Event::DocType(_) => {
                 if root.is_some() {
                     return Err(ObixError::Xml(
-                        "unexpected trailing content after XML root element".into(),
+                        "unexpected trailing DOCTYPE after XML root element".into(),
+                    ));
+                }
+            }
+            Event::CData(_) | Event::GeneralRef(_) => {
+                if stack.is_empty() {
+                    return Err(ObixError::Xml(
+                        "unexpected character data or entity reference outside XML root element"
+                            .into(),
                     ));
                 }
             }
@@ -555,6 +566,12 @@ mod tests {
         assert!(parse("<obj>").is_err());
         assert!(parse("<obj/><extra/>").is_err());
         assert!(parse("<obj/>trailing").is_err());
+        assert!(parse("garbage<obj/>").is_err());
+        assert!(parse("   <!-- ok -->\n<?xml version=\"1.0\"?><obj/>").is_ok());
+        assert!(parse("<![CDATA[bad]]><obj/>").is_err());
+        assert!(parse("<obj/><![CDATA[bad]]>").is_err());
+        assert!(parse("&amp;<obj/>").is_err());
+        assert!(parse("<obj/>&amp;").is_err());
         assert!(El::new("obj")
             .attr("is", "obix:Point control:NumericPoint")
             .is("NumericPoint"));
