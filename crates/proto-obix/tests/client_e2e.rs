@@ -32,6 +32,7 @@ struct MockState {
     watch_changed: Mutex<bool>,
     alarm_query_status: Mutex<Option<StatusCode>>,
     alarm_subject_empty: Mutex<bool>,
+    alarm_relative_href: Mutex<bool>,
 }
 
 type SharedState = Arc<MockState>;
@@ -397,11 +398,17 @@ async fn handle_alarms_query_post(
     if let Some(status) = *state.alarm_query_status.lock().unwrap() {
         return xml_resp(status, "alarm query failed");
     }
+    let alarm_href = if *state.alarm_relative_href.lock().unwrap() {
+        "a2/"
+    } else {
+        "/obix/alarms/a2/"
+    };
     xml_resp(
         StatusCode::OK,
-        r#"<obj is="obix:AlarmQueryOut">
+        format!(
+            r#"<obj is="obix:AlarmQueryOut">
             <list name="data">
-                <obj href="/obix/alarms/a2/" is="obix:Alarm" display="Fan Fault">
+                <obj href="{alarm_href}" is="obix:Alarm" display="Fan Fault">
                     <ref name="source" href="/obix/config/station/fan/"/>
                     <abstime name="timestamp" val="2026-01-02T05:00:00Z"/>
                     <str name="alarmClass" val="fault"/>
@@ -409,7 +416,8 @@ async fn handle_alarms_query_post(
                     <str name="zone" val="A1"/>
                 </obj>
             </list>
-        </obj>"#,
+        </obj>"#
+        ),
     )
 }
 
@@ -1055,4 +1063,19 @@ async fn e2e_history_get_fallback_failure_returns_get_error() {
             .await,
         Err(ObixError::HttpStatus { status: 500, .. })
     ));
+}
+
+#[tokio::test]
+async fn e2e_alarm_query_resolves_relative_href_against_query_url() {
+    let (addr, state) = spawn_mock_server().await;
+    let client = make_client(addr, "password");
+    let lobby = client.lobby().await.unwrap();
+
+    *state.alarm_relative_href.lock().unwrap() = true;
+    let alarms = client
+        .read_alarms(Some(&lobby), None, None, Some(5))
+        .await
+        .unwrap();
+    assert_eq!(alarms.len(), 1);
+    assert_eq!(alarms[0].href, "/obix/alarms/~alarmQuery/a2/");
 }

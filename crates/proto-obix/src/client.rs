@@ -1005,14 +1005,14 @@ impl ObixClient {
                     .children
                     .iter()
                     .find(|c| c.tag == "op" && c.get("name") == Some("query"));
-                let out = match query.and_then(|q| q.get("href")) {
+                match query.and_then(|q| q.get("href")) {
                     Some(q) if start.is_some() || end.is_some() || limit.is_some() => {
                         let url = rel(&subject, q)?;
                         match self
                             .post(&url, Some(&alarm_filter(start, end, limit)))
                             .await
                         {
-                            Ok(res) => res,
+                            Ok(res) => (url, res),
                             Err(
                                 err @ (ObixError::Unsupported(_)
                                 | ObixError::HttpStatus {
@@ -1020,7 +1020,7 @@ impl ObixClient {
                                 }),
                             ) => {
                                 if !alarm_elements(&el).is_empty() {
-                                    el
+                                    (subject, el)
                                 } else {
                                     return Err(err);
                                 }
@@ -1028,9 +1028,8 @@ impl ObixClient {
                             Err(err) => return Err(err),
                         }
                     }
-                    _ => el,
-                };
-                (subject, out)
+                    _ => (subject, el),
+                }
             }
             None => {
                 let url = self.resolve_op("config/Services/AlarmService", "~alarmQuery/")?;

@@ -17,21 +17,19 @@ pub const DEVICE_CONTRACTS: [&str; 4] =
 
 /// Determine the [`PointKind`] of a point element from its `is` contracts or tag.
 pub fn point_kind(el: &El) -> Option<PointKind> {
-    let is = el.get("is").unwrap_or_default();
-    let has = |needle: &str| is.split_whitespace().any(|c| c.contains(needle));
-    if has("NumericPoint") || has("NumericWritable") {
+    if el.is("NumericPoint") || el.is("NumericWritable") {
         return Some(PointKind::Numeric);
     }
-    if has("BooleanPoint") || has("BooleanWritable") {
+    if el.is("BooleanPoint") || el.is("BooleanWritable") {
         return Some(PointKind::Boolean);
     }
-    if has("EnumPoint") || has("EnumWritable") {
+    if el.is("EnumPoint") || el.is("EnumWritable") {
         return Some(PointKind::Enum);
     }
-    if has("StringPoint") || has("StringWritable") {
+    if el.is("StringPoint") || el.is("StringWritable") {
         return Some(PointKind::Str);
     }
-    if !has("Point") {
+    if !el.is("Point") && !el.is("WritablePoint") {
         return None;
     }
     tag_kind(&el.tag)
@@ -63,21 +61,21 @@ pub fn is_point(el: &El) -> bool {
     point_kind(el).is_some()
 }
 
-/// Return `true` when `el` accepts writes (`writable="true"` or a `*Writable` contract).
+/// Return `true` when `el` accepts writes (`writable="true"` or a writable point contract).
 pub fn is_writable(el: &El) -> bool {
-    el.get("writable") == Some("true")
-        || el
-            .get("is")
-            .is_some_and(|is| is.split_whitespace().any(|c| c.contains("Writable")))
+    const WRITABLE_CONTRACTS: [&str; 5] = [
+        "WritablePoint",
+        "NumericWritable",
+        "BooleanWritable",
+        "EnumWritable",
+        "StringWritable",
+    ];
+    el.get("writable") == Some("true") || WRITABLE_CONTRACTS.iter().any(|c| el.is(c))
 }
 
 /// Return `true` when `el` represents a device container rather than a point.
 pub fn is_device(el: &El) -> bool {
-    let is = el.get("is").unwrap_or_default();
-    !is_point(el)
-        && is
-            .split_whitespace()
-            .any(|c| DEVICE_CONTRACTS.iter().any(|d| c.ends_with(d)))
+    !is_point(el) && DEVICE_CONTRACTS.iter().any(|d| el.is(d))
 }
 
 /// Parse Niagara `{flag1,flag2}` status suffixes from a `display` attribute.
@@ -304,7 +302,8 @@ pub fn parse_point(el: &El) -> Option<Point> {
             continue;
         };
         let is_null = child.get("null") == Some("true")
-            || child.get("display").is_some_and(|d| d.contains("{null}"));
+            || child.get("display").is_some_and(|d| d.contains("{null}"))
+            || value_of(child, None).is_null();
         let slot_val = if is_null {
             None
         } else {
@@ -669,6 +668,19 @@ mod tests {
             r#"<ref is="/obix/def/bacnet:BacnetDevice /obix/def/driver:Device"/>"#
         )));
         assert!(!is_device(&el(r#"<ref is="baja:Folder"/>"#)));
+        assert!(is_device(&el(r#"<ref is="driver:Device"/>"#)));
+        assert!(is_device(&el(r#"<ref is="bacnet:BacnetDevice"/>"#)));
+
+        let writable_pt = el(r#"<real is="obix:WritablePoint" val="1"/>"#);
+        assert_eq!(point_kind(&writable_pt), Some(PointKind::Numeric));
+        assert!(is_writable(&writable_pt));
+
+        assert_eq!(
+            point_kind(&el(r#"<real is="NotNumericPoint" val="1"/>"#)),
+            None
+        );
+        assert!(!is_writable(&el(r#"<real is="NotWritable" val="1"/>"#)));
+        assert!(!is_device(&el(r#"<ref is="NotDevice"/>"#)));
     }
 
     #[test]
@@ -731,6 +743,13 @@ mod tests {
         assert_eq!(pt.unit.as_deref(), Some("°C"));
         assert_eq!(pt.out(), Some("42.0"));
         assert_eq!(pt.in_slot(1), None);
+
+        let pt_null_without_display = parse_point(&el(
+            r#"<real href="/obix/config/station/p/" is="obix:NumericWritable obix:Point" val="42.0"><real name="in1" val="null"/><str name="in2" val="null"/></real>"#,
+        ))
+        .unwrap();
+        assert_eq!(pt_null_without_display.in_slot(1), None);
+        assert_eq!(pt_null_without_display.in_slot(2), Some("null"));
     }
 
     #[test]
