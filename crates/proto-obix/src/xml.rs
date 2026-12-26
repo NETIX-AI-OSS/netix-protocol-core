@@ -113,9 +113,19 @@ impl El {
 
     /// Return `true` when the whitespace-delimited `is` attribute contains `contract`.
     pub fn is(&self, contract: &str) -> bool {
+        if contract.is_empty() {
+            return false;
+        }
+        let is_unqualified = !contract.contains([':', '/']);
+        let has_colon = contract.contains(':');
         self.get("is").is_some_and(|is| {
-            is.split_whitespace()
-                .any(|c| c == contract || c.ends_with(contract))
+            is.split_whitespace().any(|c| {
+                c == contract
+                    || (is_unqualified
+                        && c.rsplit_once([':', '/'])
+                            .is_some_and(|(_, local)| local == contract))
+                    || (has_colon && c.rsplit_once('/').is_some_and(|(_, tail)| tail == contract))
+            })
         })
     }
 
@@ -555,6 +565,44 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(doc.tagged("real").count(), 2);
+    }
+
+    #[test]
+    fn is_matches_exact_or_qualified_contracts_without_suffix_false_positives() {
+        let pt = El::new("real").attr("is", "obix:Point /obix/def/control:NumericWritable");
+        assert!(pt.is("Point"));
+        assert!(pt.is("obix:Point"));
+        assert!(pt.is("NumericWritable"));
+        assert!(pt.is("control:NumericWritable"));
+        assert!(pt.is("/obix/def/control:NumericWritable"));
+        assert!(!pt.is("Writable"));
+        assert!(!pt.is("NumericPoint"));
+
+        let path_pt = El::new("obj").attr("is", "/obix/def/control:Point");
+        assert!(path_pt.is("Point"));
+        assert!(path_pt.is("control:Point"));
+        assert!(!path_pt.is("obix:Point"));
+
+        let plain_pt = El::new("obj").attr("is", "Point");
+        assert!(plain_pt.is("Point"));
+        assert!(!plain_pt.is("obix:Point"));
+
+        assert!(!El::new("obj").attr("is", "NotPoint").is("Point"));
+        assert!(!El::new("obj").attr("is", "obix:NotPoint").is("Point"));
+        assert!(!El::new("obj").attr("is", "NumericPoint").is("Point"));
+        assert!(!El::new("obj").attr("is", "FooAlarm").is("Alarm"));
+        assert!(!El::new("obj").attr("is", "FakeLobby").is("Lobby"));
+        assert!(!El::new("obj").attr("is", "obix:Point").is(""));
+
+        let err = El::new("err").attr("is", "obix:BadUriErr");
+        assert!(err.is("obix:BadUriErr"));
+        assert!(err.is("BadUriErr"));
+        assert!(!err.is("Err"));
+
+        let dev = El::new("ref").attr("is", "/obix/def/driver:Device");
+        assert!(dev.is("driver:Device"));
+        assert!(dev.is("Device"));
+        assert!(!dev.is("other:Device"));
     }
 
     #[test]

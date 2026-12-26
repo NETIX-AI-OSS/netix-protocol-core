@@ -7,8 +7,8 @@ use crate::types::{
 use crate::xml::{format_abstime, format_reltime, parse_abstime, parse_reltime, El};
 
 /// XML element tags that carry an oBIX scalar value in a `val` attribute.
-pub const VALUE_TAGS: [&str; 8] = [
-    "real", "int", "bool", "enum", "str", "abstime", "reltime", "uri",
+pub const VALUE_TAGS: [&str; 10] = [
+    "real", "int", "bool", "enum", "str", "abstime", "reltime", "uri", "date", "time",
 ];
 
 /// Contract fragments identifying a device object rather than a plain folder.
@@ -43,7 +43,7 @@ pub fn tag_kind(tag: &str) -> Option<PointKind> {
         "real" | "int" => Some(PointKind::Numeric),
         "bool" => Some(PointKind::Boolean),
         "enum" => Some(PointKind::Enum),
-        "str" | "uri" | "abstime" | "reltime" => Some(PointKind::Str),
+        "str" | "uri" | "abstime" | "reltime" | "date" | "time" => Some(PointKind::Str),
         _ => None,
     }
 }
@@ -771,5 +771,79 @@ mod tests {
         .unwrap();
         assert_eq!(list.get("of"), Some("obix:real"));
         assert_eq!(list.children.len(), 2);
+    }
+
+    #[test]
+    fn date_and_time_scalar_tags_are_supported() {
+        assert!(VALUE_TAGS.contains(&"date"));
+        assert!(VALUE_TAGS.contains(&"time"));
+        assert_eq!(tag_kind("date"), Some(PointKind::Str));
+        assert_eq!(tag_kind("time"), Some(PointKind::Str));
+
+        let date_el = el(
+            r#"<date name="ScheduleDate" href="/obix/config/d/" is="obix:Point" val="2026-10-29"/>"#,
+        );
+        assert_eq!(point_kind(&date_el), Some(PointKind::Str));
+        assert_eq!(
+            value_of(&date_el, None),
+            ObixValue::Str("2026-10-29".into())
+        );
+
+        let time_el = el(
+            r#"<time name="ScheduleTime" href="/obix/config/t/" is="obix:Point" val="14:30:00"/>"#,
+        );
+        assert_eq!(point_kind(&time_el), Some(PointKind::Str));
+        assert_eq!(value_of(&time_el, None), ObixValue::Str("14:30:00".into()));
+
+        let pt_with_slots = parse_point(&el(
+            r#"<date href="/obix/config/sched/" is="obix:Point" val="2026-10-29">
+                <date name="effectiveDate" val="2026-11-01"/>
+                <time name="startTime" val="08:00:00"/>
+            </date>"#,
+        ))
+        .unwrap();
+        assert_eq!(pt_with_slots.data_type, DataType::Date);
+        assert_eq!(pt_with_slots.val, ObixValue::Str("2026-10-29".into()));
+        assert_eq!(
+            pt_with_slots
+                .slots
+                .get("effectiveDate")
+                .and_then(|v| v.as_deref()),
+            Some("2026-11-01")
+        );
+        assert_eq!(
+            pt_with_slots
+                .slots
+                .get("startTime")
+                .and_then(|v| v.as_deref()),
+            Some("08:00:00")
+        );
+
+        let hist = history_samples(&el(r#"<obj is="obix:HistoryQueryOut">
+                <list name="data">
+                    <obj><abstime name="timestamp" val="2026-10-29T00:00:00Z"/><date val="2026-10-29"/></obj>
+                    <obj><abstime name="timestamp" val="2026-10-29T01:00:00Z"/><time val="09:15:00"/></obj>
+                </list>
+            </obj>"#));
+        assert_eq!(hist.len(), 2);
+        assert_eq!(hist[0].value, ObixValue::Str("2026-10-29".into()));
+        assert_eq!(hist[1].value, ObixValue::Str("09:15:00".into()));
+
+        let alarm = alarm_of(
+            &el(r#"<obj is="obix:Alarm">
+                    <ref name="source" href="/obix/config/p/"/>
+                    <date name="eventDate" val="2026-10-29"/>
+                    <time name="eventTime" val="10:11:12"/>
+                </obj>"#),
+            "/obix/alarms/a1/",
+        );
+        assert_eq!(
+            alarm.extra.get("eventDate").and_then(|v| v.as_str()),
+            Some("2026-10-29")
+        );
+        assert_eq!(
+            alarm.extra.get("eventTime").and_then(|v| v.as_str()),
+            Some("10:11:12")
+        );
     }
 }

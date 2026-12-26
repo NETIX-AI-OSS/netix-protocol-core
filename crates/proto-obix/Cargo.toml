@@ -41,5 +41,9 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 
 [[test]]
+name = "client_e2e"
+required-features = ["aws-lc-rs"]
+
+[[test]]
 name = "republish_loopback"
 required-features = ["sim", "republish"]

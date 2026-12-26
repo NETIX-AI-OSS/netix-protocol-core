@@ -52,7 +52,7 @@ pub fn capabilities() -> Capabilities {
                 "real",
             ),
         ],
-        default_port: 443,
+        default_port: 8080,
     }
 }
 
@@ -87,7 +87,7 @@ mod tests {
         assert_eq!(json["display_name"], "oBIX");
         assert_eq!(json["discovery"], "endpoint_query");
         assert_eq!(json["browse"], "address_space");
-        assert_eq!(json["default_port"], 443);
+        assert_eq!(json["default_port"], 8080);
 
         let back: CapabilitiesDto = serde_json::from_value(json).unwrap();
         assert_eq!(back, caps.to_dto());

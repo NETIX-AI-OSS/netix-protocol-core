@@ -761,14 +761,35 @@ async fn e2e_priority_slots() {
 
 #[tokio::test]
 async fn e2e_watches_histories_alarms_and_export() {
-    let (addr, _) = spawn_mock_server().await;
-    let client = make_client(addr, "password");
+    let (addr, state) = spawn_mock_server().await;
+    let mut cfg = ObixConfig::from_host(
+        &addr.ip().to_string(),
+        addr.port(),
+        false,
+        Some("admin".into()),
+        Some("password".into()),
+    )
+    .unwrap();
+    cfg.lease = Duration::from_secs(90);
+    let client = ObixClient::new(cfg).unwrap();
     let lobby = client.lobby().await.unwrap();
 
-    // Watches (verifies origin pinning away from evil-host.example:9999)
+    // Watches (verifies origin pinning away from evil-host.example:9999 and lease application)
     let ops = client.watch_make(&lobby).await.unwrap();
     assert_eq!(ops.href.host_str(), Some("127.0.0.1"));
     assert_eq!(ops.href.port(), Some(addr.port()));
+
+    {
+        let reqs = state.requests.lock().unwrap();
+        assert!(
+            reqs.iter().any(|r| {
+                r.method == "PUT"
+                    && r.path_and_query == "/obix/watchService/watch1/lease/"
+                    && r.body.contains("PT1M30S")
+            }),
+            "watch_make should apply ObixConfig::lease to the watch lease endpoint"
+        );
+    }
 
     client
         .watch_set_lease(&ops, Duration::from_secs(120))

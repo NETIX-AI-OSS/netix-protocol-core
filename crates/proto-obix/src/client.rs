@@ -111,6 +111,25 @@ impl ObixConfig {
                 "host must be non-empty without whitespace".into(),
             ));
         }
+        if host
+            .chars()
+            .any(|c| matches!(c, '/' | '?' | '#' | '@' | '\\'))
+        {
+            return Err(ObixError::InvalidUrl(
+                "host must not contain '/', '?', '#', '@', or '\\'".into(),
+            ));
+        }
+        if host.contains(':') {
+            let unbracketed = host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(host);
+            if unbracketed.parse::<std::net::Ipv6Addr>().is_err() {
+                return Err(ObixError::InvalidUrl(format!(
+                    "invalid host '{host}': only bare or bracketed IPv6 literals may contain ':'"
+                )));
+            }
+        }
         if port == 0 {
             return Err(ObixError::InvalidUrl("port must be non-zero".into()));
         }
@@ -124,10 +143,16 @@ impl ObixConfig {
         let raw = format!("{scheme}://{formatted_host}:{port}/obix/");
         let url = Url::parse(&raw)
             .map_err(|e| ObixError::InvalidUrl(format!("invalid host '{host}': {e}")))?;
-        if url.username() != "" || url.password().is_some() {
-            return Err(ObixError::InvalidUrl(
-                "host must not embed credentials".into(),
-            ));
+        if url.username() != ""
+            || url.password().is_some()
+            || url.path() != "/obix/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || url.port_or_known_default() != Some(port)
+        {
+            return Err(ObixError::InvalidUrl(format!(
+                "invalid host '{host}': unexpected URL structure"
+            )));
         }
 
         let mut cfg = Self::new(url);
@@ -797,7 +822,10 @@ impl ObixClient {
             .unwrap_or("make");
         let make_url = rel(&with_slash(watch_service), make_rel)?;
         let el = self.post(&make_url, None).await?;
-        WatchOps::from_el(&make_url, &el)
+        let ops = WatchOps::from_el(&make_url, &el)?;
+        // Best-effort: stations that disallow lease writes keep their server default.
+        let _ = self.watch_set_lease(&ops, self.cfg.lease).await;
+        Ok(ops)
     }
 
     /// Update the lease duration of an active watch.
@@ -1298,6 +1326,7 @@ mod tests {
     use super::*;
     use crate::xml::parse;
 
+    #[cfg(feature = "aws-lc-rs")]
     #[test]
     fn config_debug_redacts_password() {
         let mut cfg = ObixConfig::from_host(
@@ -1321,6 +1350,51 @@ mod tests {
         assert!(client_dbg.contains("[REDACTED]"), "{client_dbg}");
     }
 
+    #[cfg(not(feature = "aws-lc-rs"))]
+    #[test]
+    fn client_new_requires_crypto_provider_without_default_feature() {
+        let cfg = ObixConfig::from_host("127.0.0.1", 8080, false, None, None).unwrap();
+        assert!(matches!(
+            ObixClient::new(cfg),
+            Err(ObixError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn from_host_rejects_delimiters_and_accepts_valid_hosts() {
+        for bad in [
+            "example.com/evil",
+            "example.com?a=1",
+            "example.com#frag",
+            "user@example.com",
+            "example.com\\evil",
+            "example.com:8080",
+            "[::1]:8080",
+            "[::1",
+        ] {
+            assert!(
+                matches!(
+                    ObixConfig::from_host(bad, 8080, false, None, None),
+                    Err(ObixError::InvalidUrl(_))
+                ),
+                "host {bad:?} should be rejected"
+            );
+        }
+
+        let local = ObixConfig::from_host("station.local", 443, true, None, None).unwrap();
+        assert_eq!(local.url.as_str(), "https://station.local/obix/");
+
+        let ipv4 = ObixConfig::from_host("192.168.1.10", 8080, false, None, None).unwrap();
+        assert_eq!(ipv4.url.as_str(), "http://192.168.1.10:8080/obix/");
+
+        let ipv6_bare = ObixConfig::from_host("::1", 8443, true, None, None).unwrap();
+        assert_eq!(ipv6_bare.url.as_str(), "https://[::1]:8443/obix/");
+
+        let ipv6_bracketed = ObixConfig::from_host("[::1]", 80, false, None, None).unwrap();
+        assert_eq!(ipv6_bracketed.url.as_str(), "http://[::1]/obix/");
+    }
+
+    #[cfg(feature = "aws-lc-rs")]
     #[test]
     fn url_resolution_and_origin_pinning() {
         let cfg = ObixConfig::from_host("station.local", 443, true, None, None).unwrap();
@@ -1428,6 +1502,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "aws-lc-rs")]
     #[tokio::test]
     async fn read_history_rejects_invalid_path_segments() {
         let cfg = ObixConfig::from_host("127.0.0.1", 8080, false, None, None).unwrap();
