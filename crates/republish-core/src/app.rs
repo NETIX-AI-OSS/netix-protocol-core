@@ -187,7 +187,7 @@ impl RepublisherApp {
             protocol_ids,
             config,
             config_path,
-            page: initial_page(),
+            page: Page::Overview,
             status,
             conn_values,
             interfaces,
@@ -1451,22 +1451,6 @@ impl RepublisherApp {
 }
 
 // ---- helpers ----
-
-fn initial_page() -> Page {
-    let name = std::env::var("REPUBLISHER_INITIAL_PAGE")
-        .or_else(|_| std::env::var("BACNET_REPUBLISHER_INITIAL_PAGE"))
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    match name.as_str() {
-        "overview" => Page::Overview,
-        "connect" | "discover" => Page::Connect,
-        "points" => Page::Points,
-        "republish" => Page::Republish,
-        "settings" => Page::Settings,
-        "logs" => Page::Logs,
-        _ => Page::Overview,
-    }
-}
 
 fn point_status_chip(status: Option<&PointStatus>) -> (&'static str, ChipKind) {
     match status {
