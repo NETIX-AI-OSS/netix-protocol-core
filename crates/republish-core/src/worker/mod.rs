@@ -240,6 +240,46 @@ fn emit_refresh_state_change(
     }
 }
 
+/// Books one sample's publish outcome: the batch stats, the point's status when it is tracked, and a `PointPublish` event.
+fn record_publish(
+    sender: &Sender<WorkerEvent>,
+    stats: &mut PublishStats,
+    point_status: &mut HashMap<PointIdentity, PointStatus>,
+    identity: PointIdentity,
+    result: Result<(), String>,
+) {
+    let status = point_status.get_mut(&identity);
+    let error = match result {
+        Ok(()) => {
+            stats.published += 1;
+            if let Some(status) = status {
+                status.record_publish_success();
+            }
+            None
+        }
+        Err(message) => {
+            stats.record_failure(message.clone());
+            if let Some(status) = status {
+                status.record_publish_failure(&message);
+            }
+            Some(message)
+        }
+    };
+    let _ = sender.send(WorkerEvent::PointPublish { identity, error });
+}
+
+/// Adds the publisher's running link counters to a batch, and its link error when no publish in the batch failed.
+fn finish_stats<P: MqttPublisher>(mut stats: PublishStats, publisher: &P) -> PublishStats {
+    stats.reconnects = publisher.reconnect_count();
+    stats.acked = publisher.acked_count();
+    if stats.last_error.is_none() {
+        stats.last_error = publisher
+            .connection_fatal_error()
+            .or_else(|| publisher.last_connection_error());
+    }
+    stats
+}
+
 async fn publish_samples<P: MqttPublisher + Send>(
     sender: &Sender<WorkerEvent>,
     publisher: &mut P,
@@ -257,39 +297,14 @@ async fn publish_samples<P: MqttPublisher + Send>(
         // as_json_value() yields a serde_json::Value; serializing one is infallible.
         let payload = serde_json::to_vec(&sample.value.as_json_value())
             .expect("serde_json::Value always serializes");
-        match publisher.publish(&sample.topic, payload, mqtt.retain).await {
-            Ok(()) => {
-                stats.published += 1;
-                if let Some(status) = point_status.get_mut(&identity) {
-                    status.record_publish_success();
-                }
-                let _ = sender.send(WorkerEvent::PointPublish {
-                    identity,
-                    error: None,
-                });
-            }
-            Err(error) => {
-                let message = error.to_string();
-                stats.record_failure(message.clone());
-                if let Some(status) = point_status.get_mut(&identity) {
-                    status.record_publish_failure(&message);
-                }
-                let _ = sender.send(WorkerEvent::PointPublish {
-                    identity,
-                    error: Some(message),
-                });
-            }
-        }
+        let result = publisher
+            .publish(&sample.topic, payload, mqtt.retain)
+            .await
+            .map_err(|error| error.to_string());
+        record_publish(sender, &mut stats, point_status, identity, result);
     }
 
-    stats.reconnects = publisher.reconnect_count();
-    stats.acked = publisher.acked_count();
-    if stats.last_error.is_none() {
-        stats.last_error = publisher
-            .connection_fatal_error()
-            .or_else(|| publisher.last_connection_error());
-    }
-    stats
+    finish_stats(stats, &*publisher)
 }
 
 /// Publishes one `netix_envelope` message per device (grouping the batch's samples by `device_key`) on `<device_topic_prefix>/<id>/telemetry`.
@@ -344,44 +359,13 @@ async fn publish_envelope<P: MqttPublisher + Send>(
             .publish(&topic, payload, mqtt.retain)
             .await
             .map_err(|error| error.to_string());
-        match result {
-            Ok(()) => {
-                stats.published += group.len();
-                for sample in group {
-                    let identity = PointIdentity::from_point(&sample.point);
-                    if let Some(status) = point_status.get_mut(&identity) {
-                        status.record_publish_success();
-                    }
-                    let _ = sender.send(WorkerEvent::PointPublish {
-                        identity,
-                        error: None,
-                    });
-                }
-            }
-            Err(message) => {
-                for sample in group {
-                    stats.record_failure(message.clone());
-                    let identity = PointIdentity::from_point(&sample.point);
-                    if let Some(status) = point_status.get_mut(&identity) {
-                        status.record_publish_failure(&message);
-                    }
-                    let _ = sender.send(WorkerEvent::PointPublish {
-                        identity,
-                        error: Some(message.clone()),
-                    });
-                }
-            }
+        for sample in group {
+            let identity = PointIdentity::from_point(&sample.point);
+            record_publish(sender, &mut stats, point_status, identity, result.clone());
         }
     }
 
-    stats.reconnects = publisher.reconnect_count();
-    stats.acked = publisher.acked_count();
-    if stats.last_error.is_none() {
-        stats.last_error = publisher
-            .connection_fatal_error()
-            .or_else(|| publisher.last_connection_error());
-    }
-    stats
+    finish_stats(stats, &*publisher)
 }
 
 /// Envelope `id` for a point: its `device_key`, or a display-name fallback.
@@ -820,42 +804,29 @@ async fn run_republisher<P: MqttPublisher + Send>(
             fatal_reported = true;
         }
 
-        let mut refreshed_this_iteration = false;
-        if last_full_refresh.elapsed() >= intervals.keepalive {
+        // A keepalive covers every device, so it replaces a re-resolution due in the same iteration.
+        let refresh_due = if last_full_refresh.elapsed() >= intervals.keepalive {
             last_full_refresh = Instant::now();
             last_resolve_attempt = Instant::now();
-            refreshed_this_iteration = true;
-            match proto.refresh_devices(conn, &device_instances).await {
-                Ok(refresh) => {
-                    let change = apply_refresh_state(
-                        &mut unresolved_devices,
-                        &mut device_backoffs,
-                        &refresh,
-                    );
-                    emit_refresh_state_change(
-                        sender,
-                        points,
-                        "device table keepalive",
-                        change,
-                        &mut point_status,
-                    );
-                }
-                Err(error) => {
-                    log(
-                        sender,
-                        LogLevel::Warning,
-                        format!("Device table keepalive failed: {error:#}"),
-                    );
-                }
-            }
-        }
-
-        if !refreshed_this_iteration
-            && !unresolved_devices.is_empty()
+            Some((
+                device_instances.clone(),
+                "device table keepalive",
+                "Device table keepalive failed",
+            ))
+        } else if !unresolved_devices.is_empty()
             && last_resolve_attempt.elapsed() >= intervals.reresolve
         {
             last_resolve_attempt = Instant::now();
-            let targets: Vec<u32> = unresolved_devices.iter().copied().collect();
+            let targets = unresolved_devices.iter().copied().collect();
+            Some((
+                targets,
+                "device re-resolution",
+                "Device re-resolution failed",
+            ))
+        } else {
+            None
+        };
+        if let Some((targets, label, failure)) = refresh_due {
             match proto.refresh_devices(conn, &targets).await {
                 Ok(refresh) => {
                     let change = apply_refresh_state(
@@ -863,20 +834,10 @@ async fn run_republisher<P: MqttPublisher + Send>(
                         &mut device_backoffs,
                         &refresh,
                     );
-                    emit_refresh_state_change(
-                        sender,
-                        points,
-                        "device re-resolution",
-                        change,
-                        &mut point_status,
-                    );
+                    emit_refresh_state_change(sender, points, label, change, &mut point_status);
                 }
                 Err(error) => {
-                    log(
-                        sender,
-                        LogLevel::Warning,
-                        format!("Device re-resolution failed: {error:#}"),
-                    );
+                    log(sender, LogLevel::Warning, format!("{failure}: {error:#}"));
                 }
             }
         }
