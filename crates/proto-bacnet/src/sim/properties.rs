@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use bacnet_rs::object::{ObjectIdentifier, ObjectType, PropertyIdentifier};
 use bacnet_rs::property::{self, PropertyValue};
 use bacnet_rs::service::{ReadPropertyRequest, ReadPropertyResponse};
@@ -69,10 +67,6 @@ pub fn handle_read_property(
     Some(ack)
 }
 
-fn index_devices_by_id(devices: &[DeviceEntry]) -> HashMap<u32, &DeviceEntry> {
-    devices.iter().map(|d| (d.device_id, d)).collect()
-}
-
 pub(crate) fn resolve_property_read(
     read: &PropertyRead,
     devices: &[DeviceEntry],
@@ -82,8 +76,7 @@ pub(crate) fn resolve_property_read(
     let instance = read.object_identifier.instance;
 
     if object_type == ObjectType::Device {
-        let index = index_devices_by_id(devices);
-        let device = index.get(&instance)?;
+        let device = devices.iter().find(|d| d.device_id == instance)?;
         return read_device_property(device, read.property_identifier, read.property_array_index);
     }
 

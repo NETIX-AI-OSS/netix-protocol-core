@@ -1,14 +1,8 @@
 use bacnet_rs::service::WhoIsRequest;
 
-/// Decode a Who-Is request from either bacnet-rs or bacnet-services/bacnet-encoding layout.
+/// Decode a Who-Is request; an empty or undecodable one is treated as unbounded.
 pub fn decode_whois(service_data: &[u8]) -> WhoIsRequest {
-    if service_data.is_empty() {
-        return WhoIsRequest::new();
-    }
-    if let Ok(request) = WhoIsRequest::decode(service_data) {
-        return request;
-    }
-    WhoIsRequest::new()
+    WhoIsRequest::decode(service_data).unwrap_or_else(|_| WhoIsRequest::new())
 }
 
 #[cfg(test)]
@@ -16,7 +10,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decodes_ranged_whois_from_bacnet_services_layout() {
+    fn decodes_ranged_whois() {
         let request = WhoIsRequest::for_device(1001);
         let mut encoded = Vec::new();
         request.encode(&mut encoded).unwrap();
@@ -25,5 +19,13 @@ mod tests {
         assert_eq!(decoded.device_instance_range_high_limit, Some(1001));
         assert!(decoded.matches(1001));
         assert!(!decoded.matches(1002));
+    }
+
+    #[test]
+    fn empty_and_malformed_whois_are_unbounded() {
+        // The malformed payload has a low limit (tag 0) followed by a bad high limit.
+        for payload in [&[][..], &[0x09, 0x01, 0xFF]] {
+            assert_eq!(decode_whois(payload), WhoIsRequest::new());
+        }
     }
 }
