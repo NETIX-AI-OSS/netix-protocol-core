@@ -39,7 +39,6 @@ struct ConnParams {
     password: Option<String>,
     insecure_tls: bool,
     timeout: Duration,
-    watch: bool,
     batch: bool,
     discover_depth: usize,
     browse_depth: usize,
@@ -54,7 +53,6 @@ impl fmt::Debug for ConnParams {
             .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
             .field("insecure_tls", &self.insecure_tls)
             .field("timeout", &self.timeout)
-            .field("watch", &self.watch)
             .field("batch", &self.batch)
             .field("discover_depth", &self.discover_depth)
             .field("browse_depth", &self.browse_depth)
@@ -121,7 +119,6 @@ fn parse_conn(conn: &Addressing) -> Result<ConnParams> {
         password: conn_secret(conn, "password"),
         insecure_tls: conn_bool(conn, "insecure_tls").unwrap_or(false),
         timeout: Duration::from_millis(timeout_ms as u64),
-        watch: conn_bool(conn, "watch").unwrap_or(true),
         batch: conn_bool(conn, "batch").unwrap_or(true),
         discover_depth,
         browse_depth,
@@ -584,10 +581,6 @@ impl RepublishProtocol for ObixRepublishProtocol {
             return Ok(outcome);
         }
 
-        // Note: `watch` connection preference is parsed into `params.watch`; stateless poll cycles
-        // use batch_read when enabled and supported, falling back to per-point reads.
-        let _ = params.watch;
-
         let use_batch = params.batch && lobby.batch.is_some();
         if use_batch {
             for chunk in valid.chunks(BATCH_CHUNK_SIZE) {
@@ -667,7 +660,6 @@ mod tests {
         assert_eq!(params.password, None);
         assert!(!params.insecure_tls);
         assert_eq!(params.timeout, Duration::from_millis(10_000));
-        assert!(params.watch);
         assert!(params.batch);
         assert_eq!(params.discover_depth, 3);
         assert_eq!(params.browse_depth, 3);
@@ -678,7 +670,6 @@ mod tests {
         conn.insert("discover_depth".into(), serde_json::json!(999));
         conn.insert("browse_depth".into(), serde_json::json!(999));
         conn.insert("browse_limit".into(), serde_json::json!(0));
-        conn.insert("watch".into(), serde_json::json!(false));
         conn.insert("batch".into(), serde_json::json!("false"));
         conn.insert("insecure_tls".into(), serde_json::json!(true));
         conn.insert("username".into(), serde_json::json!("op"));
@@ -688,7 +679,6 @@ mod tests {
         assert_eq!(clamped.discover_depth, 64);
         assert_eq!(clamped.browse_depth, 64);
         assert_eq!(clamped.browse_limit, 1);
-        assert!(!clamped.watch);
         assert!(!clamped.batch);
         assert!(clamped.insecure_tls);
         assert_eq!(clamped.username.as_deref(), Some("op"));

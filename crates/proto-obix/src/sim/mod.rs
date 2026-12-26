@@ -259,12 +259,8 @@ fn normalize_point_path(raw: &str) -> Option<String> {
     }
 }
 
-async fn handle_lobby(State(state): State<Arc<ServerState>>, headers: HeaderMap) -> Response {
-    if !check_auth(&state, &headers) {
-        return unauthorized_response();
-    }
-    state.metrics.record_request("obix_lobby", None);
-    let lobby = El::new("obj")
+fn lobby_el() -> El {
+    El::new("obj")
         .attr("href", "/obix/")
         .attr("is", "obix:Lobby")
         .child(
@@ -286,13 +282,14 @@ async fn handle_lobby(State(state): State<Arc<ServerState>>, headers: HeaderMap)
                 .attr("href", "config/")
                 .attr("is", "baja:Station"),
         )
-        .child(
-            El::new("ref")
-                .attr("name", "watchService")
-                .attr("href", "watchService/")
-                .attr("is", "obix:WatchService"),
-        );
-    xml_response(StatusCode::OK, &lobby)
+}
+
+async fn handle_lobby(State(state): State<Arc<ServerState>>, headers: HeaderMap) -> Response {
+    if !check_auth(&state, &headers) {
+        return unauthorized_response();
+    }
+    state.metrics.record_request("obix_lobby", None);
+    xml_response(StatusCode::OK, &lobby_el())
 }
 
 async fn handle_about(State(state): State<Arc<ServerState>>, headers: HeaderMap) -> Response {
@@ -654,5 +651,15 @@ mod tests {
             Some("/obix/config/DEV-001/temp".into())
         );
         assert_eq!(normalize_point_path("   "), None);
+    }
+
+    #[test]
+    fn simulator_lobby_does_not_advertise_watch_service() {
+        let el = lobby_el();
+        assert!(el.named("about").is_some());
+        assert!(el.named("batch").is_some());
+        assert!(el.named("config").is_some());
+        assert!(el.named("watchService").is_none());
+        assert!(el.children.iter().all(|c| !c.is("obix:WatchService")));
     }
 }

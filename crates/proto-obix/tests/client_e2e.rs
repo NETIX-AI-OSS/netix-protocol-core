@@ -30,6 +30,8 @@ struct MockState {
     point_val: Mutex<f64>,
     slots: Mutex<HashMap<String, Option<String>>>,
     watch_changed: Mutex<bool>,
+    alarm_query_status: Mutex<Option<StatusCode>>,
+    alarm_subject_empty: Mutex<bool>,
 }
 
 type SharedState = Arc<MockState>;
@@ -322,7 +324,7 @@ async fn handle_history_query_post(
 ) -> Response {
     let path = format!("/obix/histories/Station01/{point}/~historyQuery");
     record(&state, "POST", &path, &headers, &body);
-    if point == "GetOnlyTemp" {
+    if matches!(point.as_str(), "GetOnlyTemp" | "GetFail401" | "GetFail500") {
         return xml_resp(StatusCode::METHOD_NOT_ALLOWED, "POST not supported");
     }
     xml_resp(
@@ -345,6 +347,11 @@ async fn handle_history_query_get(
     let q = query.unwrap_or_default();
     let path = format!("/obix/histories/Station01/{point}/~historyQuery?{q}");
     record(&state, "GET", &path, &headers, &[]);
+    match point.as_str() {
+        "GetFail401" => return xml_resp(StatusCode::UNAUTHORIZED, "unauthorized"),
+        "GetFail500" => return xml_resp(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
+        _ => {}
+    }
     xml_resp(
         StatusCode::OK,
         r#"<obj is="obix:HistoryQueryOut">
@@ -357,6 +364,14 @@ async fn handle_history_query_get(
 
 async fn handle_alarms_subject(State(state): State<SharedState>, headers: HeaderMap) -> Response {
     record(&state, "GET", "/obix/alarms/", &headers, &[]);
+    if *state.alarm_subject_empty.lock().unwrap() {
+        return xml_resp(
+            StatusCode::OK,
+            r#"<obj href="/obix/alarms/" is="obix:AlarmSubject">
+                <op name="query" href="~alarmQuery/"/>
+            </obj>"#,
+        );
+    }
     xml_resp(
         StatusCode::OK,
         r#"<obj href="/obix/alarms/" is="obix:AlarmSubject">
@@ -379,6 +394,9 @@ async fn handle_alarms_query_post(
     body: Bytes,
 ) -> Response {
     record(&state, "POST", uri.path(), &headers, &body);
+    if let Some(status) = *state.alarm_query_status.lock().unwrap() {
+        return xml_resp(status, "alarm query failed");
+    }
     xml_resp(
         StatusCode::OK,
         r#"<obj is="obix:AlarmQueryOut">
@@ -931,5 +949,89 @@ async fn e2e_errors_redirect_blocking_and_bounds() {
     assert!(matches!(
         bounded_client.read_point("/err/huge/").await,
         Err(ObixError::ResponseTooLarge(_))
+    ));
+}
+
+#[tokio::test]
+async fn e2e_lobby_without_trailing_slash_resolves_under_obix() {
+    let (addr, _) = spawn_mock_server().await;
+    let url = reqwest::Url::parse(&format!("http://{}/obix", addr)).unwrap();
+    let mut cfg = ObixConfig::new(url);
+    cfg.username = Some("admin".into());
+    cfg.password = Some("password".into());
+    let client = ObixClient::new(cfg).unwrap();
+
+    let lobby = client.lobby().await.unwrap();
+    let prefix = format!("http://{}/obix/", addr);
+    assert_eq!(lobby.about.unwrap().as_str(), format!("{prefix}about/"));
+    assert_eq!(lobby.batch.unwrap().as_str(), format!("{prefix}batch/"));
+    assert_eq!(
+        lobby.watch_service.unwrap().as_str(),
+        format!("{prefix}watchService/")
+    );
+    assert_eq!(lobby.config.unwrap().as_str(), format!("{prefix}config/"));
+    assert_eq!(
+        lobby.histories.unwrap().as_str(),
+        format!("{prefix}histories/")
+    );
+    assert_eq!(lobby.alarms.unwrap().as_str(), format!("{prefix}alarms/"));
+}
+
+#[tokio::test]
+async fn e2e_alarm_query_errors_propagate_and_only_405_501_fallback_with_inline() {
+    let (addr, state) = spawn_mock_server().await;
+    let client = make_client(addr, "password");
+    let lobby = client.lobby().await.unwrap();
+
+    // 500 and 403 must propagate even when inline alarms exist on the subject.
+    *state.alarm_query_status.lock().unwrap() = Some(StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(matches!(
+        client.read_alarms(Some(&lobby), None, None, Some(5)).await,
+        Err(ObixError::HttpStatus { status: 500, .. })
+    ));
+
+    *state.alarm_query_status.lock().unwrap() = Some(StatusCode::FORBIDDEN);
+    assert!(matches!(
+        client.read_alarms(Some(&lobby), None, None, Some(5)).await,
+        Err(ObixError::HttpStatus { status: 403, .. })
+    ));
+
+    // 405 falls back to inline alarms when non-empty.
+    *state.alarm_query_status.lock().unwrap() = Some(StatusCode::METHOD_NOT_ALLOWED);
+    let fallback = client
+        .read_alarms(Some(&lobby), None, None, Some(5))
+        .await
+        .unwrap();
+    assert_eq!(fallback.len(), 1);
+    assert_eq!(fallback[0].message.as_deref(), Some("Overheat"));
+
+    // 405 with no inline alarms propagates the 405 error.
+    *state.alarm_subject_empty.lock().unwrap() = true;
+    assert!(matches!(
+        client.read_alarms(Some(&lobby), None, None, Some(5)).await,
+        Err(ObixError::HttpStatus { status: 405, .. })
+    ));
+}
+
+#[tokio::test]
+async fn e2e_history_get_fallback_failure_returns_get_error() {
+    let (addr, _) = spawn_mock_server().await;
+    let client = make_client(addr, "password");
+    let start: Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
+
+    // POST returns 405, GET returns 401 -> must return 401 (not 405).
+    assert!(matches!(
+        client
+            .read_history("Station01", "GetFail401", Some(start), None, Some(5))
+            .await,
+        Err(ObixError::HttpStatus { status: 401, .. })
+    ));
+
+    // POST returns 405, GET returns 500 -> must return 500 (not 405).
+    assert!(matches!(
+        client
+            .read_history("Station01", "GetFail500", Some(start), None, Some(5))
+            .await,
+        Err(ObixError::HttpStatus { status: 500, .. })
     ));
 }

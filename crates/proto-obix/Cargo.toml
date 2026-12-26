@@ -6,7 +6,8 @@ license.workspace = true
 description = "oBIX 1.1 protocol driver and adapter for the generic simulator and republisher."
 
 [features]
-default = []
+default = ["aws-lc-rs"]
+aws-lc-rs = ["rustls/aws-lc-rs"]
 # Simulator-side adapter (HTTP/XML oBIX station).
 sim = ["dep:sim-core", "dep:axum", "dep:tokio", "dep:tokio-util", "dep:anyhow", "dep:async-trait"]
 # Republisher-side adapter (oBIX HTTP client).
@@ -34,7 +35,6 @@ tokio-util = { workspace = true, optional = true }
 
 [dev-dependencies]
 axum = "0.8"
-rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
 serde_json = { workspace = true }
 sim-core = { workspace = true }
 tokio = { workspace = true }

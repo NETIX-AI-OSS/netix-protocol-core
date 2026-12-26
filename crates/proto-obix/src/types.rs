@@ -252,11 +252,12 @@ pub struct Lobby {
 impl Lobby {
     /// Resolve service hrefs from an `obix:Lobby` element against `lobby_url`.
     pub fn from_el(lobby_url: &Url, el: &El) -> Self {
+        let base = with_slash(lobby_url.clone());
         let find = |name: &str, contract: &str| {
             el.named(name)
                 .or_else(|| el.children.iter().find(|c| c.is(contract)))
                 .and_then(|c| c.get("href"))
-                .and_then(|h| rel(lobby_url, h).ok())
+                .and_then(|h| rel(&base, h).ok())
         };
         let batch = el
             .named("batch")
@@ -266,7 +267,7 @@ impl Lobby {
                     .find(|c| c.tag == "op" && c.get("in").is_some_and(|i| i.contains("BatchIn")))
             })
             .and_then(|c| c.get("href"))
-            .and_then(|h| rel(lobby_url, h).ok());
+            .and_then(|h| rel(&base, h).ok());
 
         Self {
             about: find("about", "obix:About"),

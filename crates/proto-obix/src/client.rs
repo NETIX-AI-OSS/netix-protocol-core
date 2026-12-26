@@ -338,10 +338,18 @@ impl ObixClient {
         }
 
         // `reqwest` with `rustls-tls-webpki-roots-no-provider` panics if no process-level
-        // `CryptoProvider` is installed yet; `ClientConfig::builder()` installs the single
-        // unambiguous compiled-in provider (e.g. `aws-lc-rs` or `ring`) if none is set.
+        // `CryptoProvider` is installed yet.
         if rustls::crypto::CryptoProvider::get_default().is_none() {
-            let _ = rustls::ClientConfig::builder();
+            #[cfg(feature = "aws-lc-rs")]
+            {
+                let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            }
+            #[cfg(not(feature = "aws-lc-rs"))]
+            {
+                return Err(ObixError::InvalidInput(
+                    "no rustls CryptoProvider installed; enable the default `aws-lc-rs` feature or call rustls::crypto::CryptoProvider::install_default()".into(),
+                ));
+            }
         }
 
         let http = builder.build()?;
@@ -489,14 +497,15 @@ impl ObixClient {
 
     /// Fetch the oBIX lobby and extract its service endpoints.
     pub async fn lobby(&self) -> Result<Lobby> {
-        let el = self.get(&self.cfg.url).await?;
+        let url = with_slash(self.cfg.url.clone());
+        let el = self.get(&url).await?;
         if !(el.is("Lobby") || el.named("about").is_some()) {
             return Err(ObixError::Protocol(format!(
                 "{} is not an oBIX lobby",
-                self.cfg.url.path()
+                url.path()
             )));
         }
-        Ok(Lobby::from_el(&self.cfg.url, &el))
+        Ok(Lobby::from_el(&url, &el))
     }
 
     /// Fetch station identity metadata from `obix:About`.
@@ -925,7 +934,7 @@ impl ObixClient {
                         q.append_pair("limit", &l.to_string());
                     }
                 }
-                self.get(&url).await.map_err(|_| post_err)?
+                self.get(&url).await?
             }
         };
 
@@ -946,19 +955,8 @@ impl ObixClient {
         end: Option<Timestamp>,
         limit: Option<usize>,
     ) -> Result<Vec<HistorySample>> {
-        let station = station.trim();
-        let point = point.trim();
-        if station.is_empty()
-            || point.is_empty()
-            || station.contains('/')
-            || point.contains('/')
-            || station == ".."
-            || point == ".."
-        {
-            return Err(ObixError::InvalidInput(
-                "station and point must be single non-empty path segments".into(),
-            ));
-        }
+        let station = validate_segment(station)?;
+        let point = validate_segment(point)?;
         let path = format!("histories/{station}/{point}/");
         self.read_history_at(&path, start, end, limit).await
     }
@@ -982,9 +980,25 @@ impl ObixClient {
                 let out = match query.and_then(|q| q.get("href")) {
                     Some(q) if start.is_some() || end.is_some() || limit.is_some() => {
                         let url = rel(&subject, q)?;
-                        self.post(&url, Some(&alarm_filter(start, end, limit)))
+                        match self
+                            .post(&url, Some(&alarm_filter(start, end, limit)))
                             .await
-                            .unwrap_or(el)
+                        {
+                            Ok(res) => res,
+                            Err(
+                                err @ (ObixError::Unsupported(_)
+                                | ObixError::HttpStatus {
+                                    status: 405 | 501, ..
+                                }),
+                            ) => {
+                                if !alarm_elements(&el).is_empty() {
+                                    el
+                                } else {
+                                    return Err(err);
+                                }
+                            }
+                            Err(err) => return Err(err),
+                        }
                     }
                     _ => el,
                 };
@@ -1211,6 +1225,22 @@ fn collect_flat_points(nodes: &[DiscoveredNode], out: &mut Vec<DiscoveredNode>) 
     }
 }
 
+fn validate_segment(raw: &str) -> Result<&str> {
+    let seg = raw.trim();
+    if seg.is_empty()
+        || seg == "."
+        || seg == ".."
+        || seg.chars().any(|c| {
+            matches!(c, '/' | '\\' | '?' | '#' | '%') || c.is_whitespace() || c.is_control()
+        })
+    {
+        return Err(ObixError::InvalidInput(
+            "station and point must be single non-empty path segments".into(),
+        ));
+    }
+    Ok(seg)
+}
+
 fn validate_priority_level(level: u8) -> Result<()> {
     if !(1..=16).contains(&level) {
         return Err(ObixError::InvalidInput(format!(
@@ -1360,5 +1390,66 @@ mod tests {
             href_key(&Url::parse("https://x/obix/config/a/").unwrap()),
             "/obix/config/a"
         );
+    }
+
+    #[test]
+    fn lobby_without_trailing_slash_resolves_under_obix() {
+        let base = Url::parse("https://station/obix").unwrap();
+        let lobby_el = parse(
+            r#"<obj href="/obix/" is="obix:Lobby">
+                <ref name="about" href="about/" is="obix:About"/>
+                <op name="batch" href="batch/" in="obix:BatchIn"/>
+                <ref name="config" href="config/" is="baja:Station"/>
+                <ref name="watchService" href="watchService/" is="obix:WatchService"/>
+                <ref name="histories" href="histories/" is="obix:HistoryService"/>
+                <ref name="alarms" href="alarms/" is="obix:AlarmSubject"/>
+            </obj>"#,
+        )
+        .unwrap()
+        .unwrap();
+        let lobby = Lobby::from_el(&base, &lobby_el);
+        assert_eq!(lobby.about.unwrap().as_str(), "https://station/obix/about/");
+        assert_eq!(lobby.batch.unwrap().as_str(), "https://station/obix/batch/");
+        assert_eq!(
+            lobby.config.unwrap().as_str(),
+            "https://station/obix/config/"
+        );
+        assert_eq!(
+            lobby.watch_service.unwrap().as_str(),
+            "https://station/obix/watchService/"
+        );
+        assert_eq!(
+            lobby.histories.unwrap().as_str(),
+            "https://station/obix/histories/"
+        );
+        assert_eq!(
+            lobby.alarms.unwrap().as_str(),
+            "https://station/obix/alarms/"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_history_rejects_invalid_path_segments() {
+        let cfg = ObixConfig::from_host("127.0.0.1", 8080, false, None, None).unwrap();
+        let client = ObixClient::new(cfg).unwrap();
+
+        for bad in [
+            "", "   ", ".", "..", "a?b", "a#b", "a%2Fb", "a\\b", "a/b", "a b", "a\nb",
+        ] {
+            assert!(
+                matches!(
+                    client.read_history(bad, "pt", None, None, None).await,
+                    Err(ObixError::InvalidInput(_))
+                ),
+                "station {bad:?} should be rejected"
+            );
+            assert!(
+                matches!(
+                    client.read_history("st", bad, None, None, None).await,
+                    Err(ObixError::InvalidInput(_))
+                ),
+                "point {bad:?} should be rejected"
+            );
+        }
     }
 }

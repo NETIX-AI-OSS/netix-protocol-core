@@ -389,41 +389,57 @@ pub fn parse_reltime(s: &str) -> Option<Duration> {
     let mut in_time = false;
     let mut num = String::new();
     let mut saw_unit = false;
+    let mut saw_time_unit = false;
+    let mut saw_fraction = false;
+    let mut last_rank: Option<u8> = None;
 
     for c in rest.chars() {
         match c {
-            'T' if !in_time && num.is_empty() => {
+            'T' if !in_time && num.is_empty() && !saw_fraction => {
                 in_time = true;
             }
             '0'..='9' | '.' => {
+                if saw_fraction {
+                    return None;
+                }
                 num.push(c);
             }
             unit => {
-                if num.is_empty() {
+                if num.is_empty() || num.starts_with('.') || num.ends_with('.') || saw_fraction {
                     return None;
                 }
                 let n: f64 = num.parse().ok()?;
                 if !n.is_finite() || n < 0.0 {
                     return None;
                 }
+                if num.contains('.') {
+                    saw_fraction = true;
+                }
                 num.clear();
-                let multiplier = match (in_time, unit) {
-                    (false, 'Y') => 365.0 * 86_400.0,
-                    (false, 'M') => 30.0 * 86_400.0,
-                    (false, 'W') => 604_800.0,
-                    (false, 'D') => 86_400.0,
-                    (true, 'H') => 3_600.0,
-                    (true, 'M') => 60.0,
-                    (true, 'S') => 1.0,
+                let (rank, multiplier) = match (in_time, unit) {
+                    (false, 'Y') => (0, 365.0 * 86_400.0),
+                    (false, 'M') => (1, 30.0 * 86_400.0),
+                    (false, 'W') => (2, 604_800.0),
+                    (false, 'D') => (3, 86_400.0),
+                    (true, 'H') => (4, 3_600.0),
+                    (true, 'M') => (5, 60.0),
+                    (true, 'S') => (6, 1.0),
                     _ => return None,
                 };
+                if last_rank.is_some_and(|prev| rank <= prev) {
+                    return None;
+                }
+                last_rank = Some(rank);
                 secs += n * multiplier;
                 saw_unit = true;
+                if in_time {
+                    saw_time_unit = true;
+                }
             }
         }
     }
 
-    if !saw_unit || !num.is_empty() || !secs.is_finite() {
+    if !saw_unit || (in_time && !saw_time_unit) || !num.is_empty() || !secs.is_finite() {
         return None;
     }
 
@@ -569,9 +585,28 @@ mod tests {
         assert_eq!(parse_reltime("PT5M"), Some(Duration::from_secs(300)));
         assert_eq!(parse_reltime("P1DT1H"), Some(Duration::from_secs(90_000)));
         assert_eq!(parse_reltime("PT0S"), Some(Duration::ZERO));
+        assert_eq!(parse_reltime("P1D"), Some(Duration::from_secs(86_400)));
+        assert_eq!(
+            parse_reltime("P1DT2H3M4.5S"),
+            Some(Duration::from_secs_f64(86_400.0 + 7_200.0 + 180.0 + 4.5))
+        );
+        assert_eq!(parse_reltime("PT1.5H"), Some(Duration::from_secs(5_400)));
+        assert_eq!(parse_reltime("PT1.5S"), Some(Duration::from_millis(1_500)));
         assert!(parse_reltime("PT5").is_none());
         assert!(parse_reltime("-PT5S").is_none());
         assert!(parse_reltime("P").is_none());
+        assert!(parse_reltime("PT").is_none());
+        assert!(parse_reltime("P1DT").is_none());
+        assert!(parse_reltime("PT1H2H").is_none());
+        assert!(parse_reltime("PT1M2M").is_none());
+        assert!(parse_reltime("PT1S2S").is_none());
+        assert!(parse_reltime("P1D1D").is_none());
+        assert!(parse_reltime("PT1M2H").is_none());
+        assert!(parse_reltime("PT1S2M").is_none());
+        assert!(parse_reltime("PT1.5H1M").is_none());
+        assert!(parse_reltime("P1.5DT2H").is_none());
+        assert!(parse_reltime("PT.5S").is_none());
+        assert!(parse_reltime("PT1.S").is_none());
 
         let t = parse_abstime("2026-10-29T10:00:00.000").unwrap();
         assert_eq!(parse_abstime("2026-10-29T14:00:00+04:00"), Some(t));

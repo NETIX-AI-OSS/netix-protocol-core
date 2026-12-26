@@ -38,7 +38,6 @@ pub fn capabilities() -> Capabilities {
             FieldSpec::secret("password", "Password"),
             FieldSpec::bool("insecure_tls", "Insecure TLS", false),
             FieldSpec::u32("timeout_ms", "Timeout (ms)", 10_000),
-            FieldSpec::bool("watch", "Use Watch", true),
             FieldSpec::bool("batch", "Use Batch Read", true),
             FieldSpec::u32("discover_depth", "Discover depth", 3),
             FieldSpec::u32("browse_depth", "Browse depth", 3),
@@ -92,6 +91,7 @@ mod tests {
 
         let back: CapabilitiesDto = serde_json::from_value(json).unwrap();
         assert_eq!(back, caps.to_dto());
+        assert!(!back.connection_fields.iter().any(|f| f.key == "watch"));
 
         let password = back
             .connection_fields
