@@ -14,6 +14,7 @@ use proto_api::{Addressing, BrowseKind, Capabilities, DiscoveryKind};
 
 pub use events::{RepublisherLifecycle, WorkerChannel, WorkerEvent, WorkerReceiver, WorkerSender};
 
+use crate::addressing::get_u32;
 use crate::config::{MqttConfig, PayloadFormat};
 use crate::defaults::POLL_INTERVAL_SECS;
 use crate::import::{merge_imported_points, point_from_discovered};
@@ -68,11 +69,7 @@ struct RefreshStateChange {
 }
 
 fn device_instance(point: &PointConfig) -> Option<u32> {
-    match point.addressing.get("device_instance")? {
-        serde_json::Value::Number(n) => n.as_u64().map(|v| v as u32),
-        serde_json::Value::String(s) => s.trim().parse().ok(),
-        _ => None,
-    }
+    get_u32(&point.addressing, "device_instance")
 }
 
 /// Whether a point's device is currently unavailable to poll (unresolved I-Am address or inside a backoff window); non-BACnet points are never device-blocked.

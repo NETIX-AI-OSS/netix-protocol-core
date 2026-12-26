@@ -20,9 +20,10 @@ use bacnet_types::enums::{ObjectType, PropertyIdentifier};
 use bacnet_types::primitives::ObjectIdentifier;
 use futures_util::stream::{self, StreamExt};
 use proto_api::{Addressing, Capabilities};
+use republish_core::addressing::{get_non_blank_str, get_u32, get_u64};
 use republish_core::model::{
-    json_scalar, now_millis, BrowseOutcome, DiscoverOutcome, DiscoveredDevice, DiscoveredPoint,
-    PointConfig, PointFailure, PointSample, PollOutcome, RefreshOutcome,
+    now_millis, BrowseOutcome, DiscoverOutcome, DiscoveredDevice, DiscoveredPoint, PointConfig,
+    PointFailure, PointSample, PollOutcome, RefreshOutcome,
 };
 use republish_core::network::{ipv4_interfaces, NetworkInterface};
 use republish_core::RepublishProtocol;
@@ -144,37 +145,23 @@ fn conn_bool(conn: &Addressing, key: &str) -> bool {
     }
 }
 
-fn conn_str(conn: &Addressing, key: &str) -> Option<String> {
-    conn.get(key)
-        .map(json_scalar)
-        .filter(|s| !s.trim().is_empty())
-}
-
-fn conn_u64(conn: &Addressing, key: &str) -> Option<u64> {
-    match conn.get(key)? {
-        serde_json::Value::Number(n) => n.as_u64(),
-        serde_json::Value::String(s) => s.trim().parse().ok(),
-        _ => None,
-    }
-}
-
 fn parse_conn(conn: &Addressing, interfaces: &[NetworkInterface]) -> ConnCfg {
-    let interface = conn_str(conn, "interface")
+    let interface = get_non_blank_str(conn, "interface")
         .and_then(|s| s.parse::<Ipv4Addr>().ok())
         .or_else(|| interfaces.first().map(|i| i.addr))
         .unwrap_or(Ipv4Addr::UNSPECIFIED);
-    let port = conn_u64(conn, "port").unwrap_or(0) as u16;
-    let broadcast = conn_str(conn, "broadcast_address")
+    let port = get_u64(conn, "port").unwrap_or(0) as u16;
+    let broadcast = get_non_blank_str(conn, "broadcast_address")
         .and_then(|s| s.parse::<Ipv4Addr>().ok())
         .unwrap_or(Ipv4Addr::BROADCAST);
-    let bbmd = conn_str(conn, "bbmd_address")
+    let bbmd = get_non_blank_str(conn, "bbmd_address")
         .and_then(|s| s.parse::<Ipv4Addr>().ok())
         .map(|address| BbmdCfg {
             address,
-            port: conn_u64(conn, "bbmd_port").unwrap_or(47808) as u16,
-            ttl_secs: conn_u64(conn, "bbmd_ttl_secs").unwrap_or(300) as u16,
+            port: get_u64(conn, "bbmd_port").unwrap_or(47808) as u16,
+            ttl_secs: get_u64(conn, "bbmd_ttl_secs").unwrap_or(300) as u16,
         });
-    let bind_failure_policy = match conn_str(conn, "bind_failure_policy")
+    let bind_failure_policy = match get_non_blank_str(conn, "bind_failure_policy")
         .unwrap_or_else(|| "skip".into())
         .to_ascii_lowercase()
         .as_str()
@@ -189,9 +176,9 @@ fn parse_conn(conn: &Addressing, interfaces: &[NetworkInterface]) -> ConnCfg {
         port,
         broadcast,
         bbmd,
-        discovery_window_ms: conn_u64(conn, "discovery_window_ms").unwrap_or(3000),
-        apdu_timeout_ms: conn_u64(conn, "apdu_timeout_ms").unwrap_or(2000),
-        poll_concurrency: conn_u64(conn, "poll_concurrency").unwrap_or(8) as usize,
+        discovery_window_ms: get_u64(conn, "discovery_window_ms").unwrap_or(3000),
+        apdu_timeout_ms: get_u64(conn, "apdu_timeout_ms").unwrap_or(2000),
+        poll_concurrency: get_u64(conn, "poll_concurrency").unwrap_or(8) as usize,
     }
 }
 
@@ -698,31 +685,16 @@ struct PollRequest {
     property_identifier: PropertyIdentifier,
 }
 
-fn addr_str(point: &PointConfig, key: &str) -> Option<String> {
-    point
-        .addressing
-        .get(key)
-        .map(json_scalar)
-        .filter(|s| !s.trim().is_empty())
-}
-
-fn addr_u32(point: &PointConfig, key: &str) -> Option<u32> {
-    match point.addressing.get(key)? {
-        serde_json::Value::Number(n) => n.as_u64().map(|v| v as u32),
-        serde_json::Value::String(s) => s.trim().parse().ok(),
-        _ => None,
-    }
-}
-
 impl PollRequest {
     fn from_point(point: PointConfig) -> Result<Self> {
-        let device_instance = addr_u32(&point, "device_instance")
+        let device_instance = get_u32(&point.addressing, "device_instance")
             .ok_or_else(|| anyhow!("missing device_instance"))?;
-        let type_text = addr_str(&point, "object_type").unwrap_or_default();
+        let type_text = get_non_blank_str(&point.addressing, "object_type").unwrap_or_default();
         let object_type = object_type_from_text(&type_text)
             .ok_or_else(|| anyhow!("unknown object type '{type_text}'"))?;
-        let object_instance = addr_u32(&point, "object_instance").unwrap_or(0);
-        let prop_text = addr_str(&point, "property").unwrap_or_else(|| "present_value".into());
+        let object_instance = get_u32(&point.addressing, "object_instance").unwrap_or(0);
+        let prop_text = get_non_blank_str(&point.addressing, "property")
+            .unwrap_or_else(|| "present_value".into());
         let property_identifier = property_identifier_from_text(&prop_text)
             .ok_or_else(|| anyhow!("unknown property '{prop_text}'"))?;
         let object_identifier = ObjectIdentifier::new(object_type, object_instance)

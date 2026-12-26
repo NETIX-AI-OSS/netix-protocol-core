@@ -9,6 +9,7 @@ use std::time::Duration;
 use anyhow::{anyhow, Context as _, Result};
 use futures_util::stream::{self, StreamExt};
 use proto_api::{Addressing, Capabilities};
+use republish_core::addressing::{get_non_blank_str, get_str, get_u64};
 use republish_core::model::{
     now_millis, BrowseOutcome, DiscoverOutcome, DiscoveredDevice, DiscoveredPoint, PointConfig,
     PointFailure, PointSample, PollOutcome, TelemetryValue,
@@ -42,6 +43,7 @@ pub fn republish_factory() -> Box<dyn RepublishProtocol> {
     })
 }
 
+#[derive(Clone)]
 struct ConnParams {
     host: String,
     port: u16,
@@ -53,53 +55,24 @@ struct ConnParams {
     browse_count: u16,
 }
 
-impl Clone for ConnParams {
-    fn clone(&self) -> Self {
-        Self {
-            host: self.host.clone(),
-            port: self.port,
-            unit: self.unit,
-            timeout: self.timeout,
-            scan_concurrency: self.scan_concurrency,
-            max_hosts: self.max_hosts,
-            browse_start: self.browse_start,
-            browse_count: self.browse_count,
-        }
-    }
-}
-
-fn conn_str(conn: &Addressing, key: &str) -> Option<String> {
-    conn.get(key).map(republish_core::model::json_scalar)
-}
-
-fn conn_u64(conn: &Addressing, key: &str) -> Option<u64> {
-    match conn.get(key)? {
-        serde_json::Value::Number(n) => n.as_u64(),
-        serde_json::Value::String(s) => s.trim().parse().ok(),
-        _ => None,
-    }
-}
-
 fn parse_conn(conn: &Addressing) -> Result<ConnParams> {
-    let host = conn_str(conn, "host")
-        .filter(|h| !h.trim().is_empty())
-        .ok_or_else(|| anyhow!("Modbus host is required"))?;
-    let port = conn_u64(conn, "port").unwrap_or(502) as u16;
-    let unit = conn_u64(conn, "unit_id").unwrap_or(1) as u8;
-    let timeout_ms = conn_u64(conn, "timeout_ms").unwrap_or(1000);
+    let host = get_non_blank_str(conn, "host").ok_or_else(|| anyhow!("Modbus host is required"))?;
+    let port = get_u64(conn, "port").unwrap_or(502) as u16;
+    let unit = get_u64(conn, "unit_id").unwrap_or(1) as u8;
+    let timeout_ms = get_u64(conn, "timeout_ms").unwrap_or(1000);
     Ok(ConnParams {
         host: host.trim().to_string(),
         port,
         unit,
         timeout: Duration::from_millis(timeout_ms.max(100)),
-        scan_concurrency: conn_u64(conn, "scan_concurrency").unwrap_or(32).max(1) as usize,
-        max_hosts: conn_u64(conn, "max_hosts")
+        scan_concurrency: get_u64(conn, "scan_concurrency").unwrap_or(32).max(1) as usize,
+        max_hosts: get_u64(conn, "max_hosts")
             .unwrap_or(scan::DEFAULT_MAX_HOSTS as u64)
             .max(1) as u32,
-        browse_start: conn_u64(conn, "browse_start")
+        browse_start: get_u64(conn, "browse_start")
             .unwrap_or(DEFAULT_BROWSE_START as u64)
             .min(u16::MAX as u64) as u16,
-        browse_count: conn_u64(conn, "browse_count")
+        browse_count: get_u64(conn, "browse_count")
             .unwrap_or(DEFAULT_BROWSE_COUNT as u64)
             .clamp(1, u16::MAX as u64) as u16,
     })
@@ -391,31 +364,16 @@ fn push_register_point(
     });
 }
 
-fn addr_str(point: &PointConfig, key: &str) -> Option<String> {
-    point
-        .addressing
-        .get(key)
-        .map(republish_core::model::json_scalar)
-}
-
-fn addr_u64(point: &PointConfig, key: &str) -> Option<u64> {
-    match point.addressing.get(key)? {
-        serde_json::Value::Number(n) => n.as_u64(),
-        serde_json::Value::String(s) => s.trim().parse().ok(),
-        _ => None,
-    }
-}
-
 async fn read_point(
     ctx: &mut Context,
     params: &ConnParams,
     point: &PointConfig,
 ) -> Result<TelemetryValue> {
-    let table = addr_str(point, "table").unwrap_or_else(|| "holding".into());
-    let address = addr_u64(point, "address").unwrap_or(0) as u16;
-    let datatype = addr_str(point, "datatype").unwrap_or_else(|| "u16".into());
-    let word_order = addr_str(point, "word_order").unwrap_or_else(|| "big".into());
-    let scale = addr_str(point, "scale")
+    let table = get_str(&point.addressing, "table").unwrap_or_else(|| "holding".into());
+    let address = get_u64(&point.addressing, "address").unwrap_or(0) as u16;
+    let datatype = get_str(&point.addressing, "datatype").unwrap_or_else(|| "u16".into());
+    let word_order = get_str(&point.addressing, "word_order").unwrap_or_else(|| "big".into());
+    let scale = get_str(&point.addressing, "scale")
         .and_then(|s| s.trim().parse::<f64>().ok())
         .filter(|s| *s != 0.0)
         .unwrap_or(1.0);

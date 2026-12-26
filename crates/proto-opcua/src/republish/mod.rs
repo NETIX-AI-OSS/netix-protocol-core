@@ -11,9 +11,10 @@ use opcua::types::{
     TimestampsToReturn, Variant,
 };
 use proto_api::{Addressing, Capabilities};
+use republish_core::addressing::get_non_blank_str;
 use republish_core::model::{
-    json_scalar, now_millis, BrowseOutcome, DiscoverOutcome, DiscoveredDevice, DiscoveredPoint,
-    PointConfig, PointFailure, PointSample, PollOutcome, TelemetryValue,
+    now_millis, BrowseOutcome, DiscoverOutcome, DiscoveredDevice, DiscoveredPoint, PointConfig,
+    PointFailure, PointSample, PollOutcome, TelemetryValue,
 };
 use republish_core::RepublishProtocol;
 use tokio::task::JoinHandle;
@@ -35,12 +36,6 @@ pub fn republish_factory() -> Box<dyn RepublishProtocol> {
     })
 }
 
-fn conn_str(conn: &Addressing, key: &str) -> Option<String> {
-    conn.get(key)
-        .map(json_scalar)
-        .filter(|s| !s.trim().is_empty())
-}
-
 struct Connection {
     session: Arc<Session>,
     handle: JoinHandle<opcua::types::StatusCode>,
@@ -54,7 +49,7 @@ impl Connection {
 }
 
 fn security_policy_url(conn: &Addressing) -> Result<&'static str> {
-    let policy = conn_str(conn, "security_policy").unwrap_or_else(|| "none".into());
+    let policy = get_non_blank_str(conn, "security_policy").unwrap_or_else(|| "none".into());
     match policy.to_ascii_lowercase().as_str() {
         "none" => Ok(SECURITY_NONE),
         "basic256sha256" => Ok(SECURITY_BASIC256SHA256),
@@ -63,7 +58,7 @@ fn security_policy_url(conn: &Addressing) -> Result<&'static str> {
 }
 
 fn security_mode(conn: &Addressing) -> Result<MessageSecurityMode> {
-    let mode = conn_str(conn, "security_mode").unwrap_or_else(|| "none".into());
+    let mode = get_non_blank_str(conn, "security_mode").unwrap_or_else(|| "none".into());
     match mode.to_ascii_lowercase().as_str() {
         "none" => Ok(MessageSecurityMode::None),
         "sign" => Ok(MessageSecurityMode::Sign),
@@ -73,8 +68,8 @@ fn security_mode(conn: &Addressing) -> Result<MessageSecurityMode> {
 }
 
 fn identity_token(conn: &Addressing) -> IdentityToken {
-    let username = conn_str(conn, "username").unwrap_or_default();
-    let password = conn_str(conn, "password").unwrap_or_default();
+    let username = get_non_blank_str(conn, "username").unwrap_or_default();
+    let password = get_non_blank_str(conn, "password").unwrap_or_default();
     if username.trim().is_empty() {
         IdentityToken::Anonymous
     } else {
@@ -143,8 +138,8 @@ fn endpoint_detail(endpoint: &opcua::types::EndpointDescription) -> String {
 }
 
 async fn connect(conn: &Addressing) -> Result<Connection> {
-    let url =
-        conn_str(conn, "endpoint_url").ok_or_else(|| anyhow!("OPC UA endpoint_url is required"))?;
+    let url = get_non_blank_str(conn, "endpoint_url")
+        .ok_or_else(|| anyhow!("OPC UA endpoint_url is required"))?;
     let policy = security_policy_url(conn)?;
     let mode = security_mode(conn)?;
     if policy != SECURITY_NONE && mode == MessageSecurityMode::None {
@@ -160,7 +155,7 @@ async fn connect(conn: &Addressing) -> Result<Connection> {
         .create_sample_keypair(policy != SECURITY_NONE)
         .trust_server_certs(true)
         .session_retry_limit(1);
-    if let Some(pki_dir) = conn_str(conn, "pki_dir") {
+    if let Some(pki_dir) = get_non_blank_str(conn, "pki_dir") {
         builder = builder.pki_dir(pki_dir);
     }
     let mut client = builder
@@ -298,7 +293,7 @@ impl RepublishProtocol for OpcuaRepublishProtocol {
     }
 
     async fn discover(&self, conn: &Addressing) -> Result<DiscoverOutcome> {
-        let url = conn_str(conn, "endpoint_url")
+        let url = get_non_blank_str(conn, "endpoint_url")
             .ok_or_else(|| anyhow!("OPC UA endpoint_url is required"))?;
         let client = discovery_client()?;
         let mut warnings = Vec::new();
@@ -369,7 +364,9 @@ impl RepublishProtocol for OpcuaRepublishProtocol {
         let mut to_read = Vec::with_capacity(enabled.len());
         let mut valid = Vec::with_capacity(enabled.len());
         for point in &enabled {
-            match conn_str(&point.addressing, "node_id").and_then(|s| s.parse::<NodeId>().ok()) {
+            match get_non_blank_str(&point.addressing, "node_id")
+                .and_then(|s| s.parse::<NodeId>().ok())
+            {
                 Some(node_id) => {
                     to_read.push(read_value_id(node_id));
                     valid.push(*point);
@@ -484,7 +481,7 @@ async fn browse_variables(
     let mut node_ids = Vec::new();
     for point in &points {
         let Some(node_id) =
-            conn_str(&point.addressing, "node_id").and_then(|s| s.parse::<NodeId>().ok())
+            get_non_blank_str(&point.addressing, "node_id").and_then(|s| s.parse::<NodeId>().ok())
         else {
             continue;
         };

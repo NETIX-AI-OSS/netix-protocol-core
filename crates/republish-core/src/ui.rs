@@ -91,13 +91,6 @@ pub fn palette(theme: UiTheme) -> Palette {
     }
 }
 
-pub fn app_style(palette: Palette) -> iced::theme::Style {
-    iced::theme::Style {
-        background_color: palette.background,
-        text_color: palette.text,
-    }
-}
-
 pub fn brand<'a, Message: 'a>() -> Element<'a, Message> {
     svg(svg::Handle::from_memory(icon_bytes(Icon::Brand)))
         .width(Length::Fixed(206.0))
@@ -178,10 +171,6 @@ pub fn sidebar_style(palette: Palette) -> iced::widget::container::Style {
 
 pub fn status_bar_style(palette: Palette) -> iced::widget::container::Style {
     panel_style(palette.surface, palette.border, 0.0, false)
-}
-
-pub fn row_style(palette: Palette) -> iced::widget::container::Style {
-    panel_style(palette.surface_alt, palette.border, 6.0, false)
 }
 
 pub fn section_title<'a, Message: 'a>(
