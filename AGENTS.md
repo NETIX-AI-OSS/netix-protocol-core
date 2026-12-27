@@ -3,7 +3,7 @@
 Guidance for coding agents and people working in this repository.
 
 ## What this is
-A Cargo workspace of six protocol-adapter library crates and no binaries. The simulator and
+A Cargo workspace of seven protocol-adapter library crates and no binaries. The simulator and
 republisher binaries live in other repositories and pin these crates by a `vX.Y.Z-core` git tag.
 Adapters parse bytes from untrusted networks and the serde types are a JSON wire contract, so a
 careless change crashes a poll loop or breaks consumers at their next tag bump.

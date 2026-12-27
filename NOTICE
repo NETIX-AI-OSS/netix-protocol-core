@@ -35,3 +35,13 @@ Third-party components with different licenses
    License: MIT (see https://github.com/slowtec/tokio-modbus/blob/main/LICENSE).
    Depending on / linking this crate from this Apache-2.0 workspace is permitted
    by the MIT license.
+
+4. webpki-roots
+   Used by: crates/proto-obix (transitively via reqwest `rustls-tls`).
+   License: CDLA-Permissive-2.0 (Community Data License Agreement – Permissive,
+   Version 2.0).
+
+5. matchit
+   Used by: crates/proto-obix (transitively via axum under the `sim` feature
+   and dev-dependencies).
+   License: MIT AND BSD-3-Clause.

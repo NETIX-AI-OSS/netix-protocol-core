@@ -11,7 +11,7 @@ serde types are a JSON wire contract read by agents and UIs.
 - `crates/proto-api/src/lib.rs` neutral types: `PointKind`, `PointValue`, `Addressing`, `FieldSpec`, `FieldKind`, `Capabilities`, `CapabilitiesDto`, `base_key`
 - `crates/sim-core/` simulator core: `SimProtocol` (`src/protocol.rs`), YAML `SimulatorConfig` (`src/config.rs`), republisher config emit (`src/republisher_export.rs`)
 - `crates/republish-core/` republisher core: `RepublishProtocol` (`src/protocol.rs`), wire model (`src/model.rs`), TOML `AppConfig` (`src/config.rs`), `src/defaults.rs`, `src/topic.rs`, `src/mqtt.rs`, `src/worker/`; iced GUI only in `src/app.rs`, `src/ui.rs` (feature `gui`)
-- `crates/proto-bacnet/`, `crates/proto-modbus/`, `crates/proto-opcua/` adapters: `src/sim/` behind feature `sim`, `src/republish/` behind feature `republish`
+- `crates/proto-bacnet/`, `crates/proto-modbus/`, `crates/proto-obix/`, `crates/proto-opcua/` adapters: `src/sim/` behind feature `sim`, `src/republish/` behind feature `republish`
 - Never review line by line: `crates/proto-bacnet/vendor/bacnet-transport/` (see contracts), `Cargo.lock`, `crates/proto-bacnet/fuzz/Cargo.lock`
 
 ## Invariants
