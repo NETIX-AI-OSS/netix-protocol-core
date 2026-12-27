@@ -21,7 +21,7 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on:
       group: e2e-worker
-      labels: [build-heavy]
+      labels: [build-heavy, X64]
     container: rust:bookworm
     timeout-minutes: 30
     steps:
@@ -180,7 +180,7 @@ jobs:
     name: Kani decoder proofs
     runs-on:
       group: e2e-worker
-      labels: [build-heavy]
+      labels: [build-heavy, X64]
     # The ARM64 Kani release needs glibc 2.39 or newer.
     container: rust:trixie
     timeout-minutes: 45
