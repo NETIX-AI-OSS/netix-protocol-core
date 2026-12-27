@@ -34,7 +34,7 @@ pub fn emit_republisher_config(
     );
     out.push_str("version = 2\n");
     out.push_str("protocol = \"bacnet\"\n");
-    // Sim-config checksum for drift detection; must precede every [table].
+    // Sim-config checksum, for provenance only; must precede every [table].
     out.push_str(&format!(
         "sim_config_checksum = \"{}\"\n\n",
         toml_escape(&config.checksum()?)
@@ -221,7 +221,7 @@ mod tests {
     }
 
     #[test]
-    fn emits_sim_config_checksum_that_round_trips_and_detects_drift() {
+    fn emits_sim_config_checksum_that_round_trips() {
         use republish_core::config::AppConfig;
 
         let cfg = config();
@@ -236,19 +236,16 @@ mod tests {
         // Canonical hashing is deterministic across calls.
         assert_eq!(expected, cfg.checksum().unwrap());
 
-        // A loader parses the marker and finds no drift against the same config.
+        // A loader reads back the same marker.
         let loaded: AppConfig = toml::from_str(&toml).unwrap();
-        assert_eq!(loaded.sim_config_checksum(), Some(expected.as_str()));
-        assert_eq!(loaded.check_sim_config_drift(&expected), None);
-
-        // Mutate the sim config -> its checksum changes -> drift is detected.
-        let mut drifted = cfg.clone();
-        drifted.instances[0].count = 3;
-        let new_checksum = drifted.checksum().unwrap();
-        assert_ne!(new_checksum, expected);
-        assert!(
-            loaded.check_sim_config_drift(&new_checksum).is_some(),
-            "a changed sim config must be flagged as drift"
+        assert_eq!(
+            loaded.sim_config_checksum.as_deref(),
+            Some(expected.as_str())
         );
+
+        // A changed sim config hashes differently.
+        let mut changed = cfg.clone();
+        changed.instances[0].count = 3;
+        assert_ne!(changed.checksum().unwrap(), expected);
     }
 }

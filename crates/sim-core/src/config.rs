@@ -118,7 +118,7 @@ impl SimulatorConfig {
         serde_json::to_vec(&value).map_err(ConfigError::Serialize)
     }
 
-    /// SHA-256 hex of [`canonical_bytes`](Self::canonical_bytes); the `sim_config_checksum` provenance marker used to detect config drift.
+    /// SHA-256 hex of [`canonical_bytes`](Self::canonical_bytes); the `sim_config_checksum` provenance marker stamped into an emitted republisher config.
     pub fn checksum(&self) -> Result<String, ConfigError> {
         Ok(republish_core::checksum::sha256_hex(
             &self.canonical_bytes()?,
@@ -178,6 +178,16 @@ impl std::fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
+/// Writes `contents` to `path`, creating the parent directory when needed.
+fn write_file(path: &Path, contents: &str) -> Result<(), ConfigError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(ConfigError::Io)?;
+        }
+    }
+    std::fs::write(path, contents).map_err(ConfigError::Io)
+}
+
 /// Bundled sample configuration (same content as the repo `config.yaml`).
 pub const DEFAULT_CONFIG: &str = include_str!("../config.yaml");
 
@@ -187,12 +197,7 @@ impl SimulatorConfig {
         if path.exists() {
             return Ok(false);
         }
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(ConfigError::Io)?;
-            }
-        }
-        std::fs::write(path, DEFAULT_CONFIG).map_err(ConfigError::Io)?;
+        write_file(path, DEFAULT_CONFIG)?;
         Ok(true)
     }
 
@@ -208,21 +213,11 @@ impl SimulatorConfig {
 
     pub fn write_config(path: &Path, config: &SimulatorConfig) -> Result<(), ConfigError> {
         let yaml = serde_yaml_bw::to_string(config).map_err(ConfigError::Yaml)?;
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(ConfigError::Io)?;
-            }
-        }
-        std::fs::write(path, yaml).map_err(ConfigError::Io)
+        write_file(path, &yaml)
     }
 
     pub fn write_default_config(path: &Path) -> Result<(), ConfigError> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(ConfigError::Io)?;
-            }
-        }
-        std::fs::write(path, DEFAULT_CONFIG).map_err(ConfigError::Io)
+        write_file(path, DEFAULT_CONFIG)
     }
 
     pub fn expand(&self) -> Result<Vec<DeviceSpec>, ConfigError> {

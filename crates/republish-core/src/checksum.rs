@@ -1,8 +1,8 @@
-//! Provenance checksum for an emitted republisher config, stamped as `sim_config_checksum` so a stale, un-regenerated config becomes detectable drift.
+//! Provenance checksum for an emitted republisher config, stamped as `sim_config_checksum` to record which simulator config it came from.
 
 use sha2::{Digest, Sha256};
 
-/// Lowercase hex SHA-256 of `bytes`; used to stamp and later verify the `sim_config_checksum` provenance marker.
+/// Lowercase hex SHA-256 of `bytes`; used to stamp the `sim_config_checksum` provenance marker.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut hex = String::with_capacity(digest.len() * 2);
