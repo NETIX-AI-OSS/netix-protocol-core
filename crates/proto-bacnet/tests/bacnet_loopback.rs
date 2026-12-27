@@ -2,7 +2,7 @@
 
 use bacnet_client::client::BACnetClient;
 use bacnet_encoding::apdu::{
-    self, encode_apdu, Apdu, ComplexAck, UnconfirmedRequest as UnconfirmedRequestPdu,
+    self, encode_apdu, Apdu, ComplexAck, RejectPdu, UnconfirmedRequest as UnconfirmedRequestPdu,
 };
 use bacnet_encoding::npdu::view::NetworkPriority;
 use bacnet_network::layer::{ApduReceiver, NetworkLayer};
@@ -14,14 +14,15 @@ use bacnet_services::who_is::IAmRequest;
 use bacnet_transport::bip::{BipTransport, DEFAULT_BACNET_PORT};
 use bacnet_transport::port::TransportPort;
 use bacnet_types::enums::{
-    ConfirmedServiceChoice, ObjectType, PropertyIdentifier, Segmentation, UnconfirmedServiceChoice,
+    ConfirmedServiceChoice, ObjectType, PropertyIdentifier, RejectReason, Segmentation,
+    UnconfirmedServiceChoice,
 };
 use bacnet_types::primitives::ObjectIdentifier;
 use bytes::{Bytes, BytesMut};
 use proto_api::Addressing;
 use proto_bacnet::test_support::{
     browse_device_points_with_client, collect_discovered_devices, discover_devices_with_client,
-    poll_points_once_with_client, resolve_device_key_with_client, scan_device_objects_with_client,
+    poll_points_once_with_client, resolve_device_key_with_client,
 };
 use republish_core::model::{PointConfig, TelemetryValue};
 use std::net::Ipv4Addr;
@@ -64,7 +65,9 @@ async fn scans_object_metadata_best_effort() {
     announce_device(&client, &mut server_net, DEVICE_INSTANCE).await;
 
     let server = tokio::spawn(async move {
-        for _ in 0..6 {
+        let mut refused_batches = 0;
+        // Object-list length and entry, the refused batch, then one read per property.
+        for _ in 0..7 {
             let received = timeout(Duration::from_secs(2), server_rx.recv())
                 .await
                 .unwrap()
@@ -73,6 +76,11 @@ async fn scans_object_metadata_best_effort() {
             else {
                 panic!("expected confirmed request");
             };
+            if request.service_choice == ConfirmedServiceChoice::READ_PROPERTY_MULTIPLE {
+                send_reject(&mut server_net, &received.source_mac, request.invoke_id).await;
+                refused_batches += 1;
+                continue;
+            }
             assert_eq!(
                 request.service_choice,
                 ConfirmedServiceChoice::READ_PROPERTY
@@ -89,24 +97,33 @@ async fn scans_object_metadata_best_effort() {
             .await;
         }
         server_net.stop().await.unwrap();
+        refused_batches
     });
 
-    let objects = scan_device_objects_with_client(&client, DEVICE_INSTANCE, 8)
+    let points = browse_device_points_with_client(&client, DEVICE_INSTANCE, "ahu-12")
         .await
         .unwrap();
 
-    assert_eq!(objects.len(), 1);
-    assert_eq!(objects[0].object_type, "analog_input");
-    assert_eq!(objects[0].object_instance, 1);
-    assert_eq!(objects[0].object_name.as_deref(), Some("Supply Temp"));
+    assert_eq!(points.len(), 1);
+    assert_eq!(points[0].device_key, "ahu-12");
     assert_eq!(
-        objects[0].description.as_deref(),
+        points[0].addressing,
+        Addressing::from([
+            ("device_instance".into(), serde_json::json!(DEVICE_INSTANCE)),
+            ("object_type".into(), serde_json::json!("analog_input")),
+            ("object_instance".into(), serde_json::json!(1)),
+            ("property".into(), serde_json::json!("present_value")),
+        ])
+    );
+    assert_eq!(points[0].name.as_deref(), Some("Supply Temp"));
+    assert_eq!(
+        points[0].description.as_deref(),
         Some("AHU supply temperature")
     );
-    assert_eq!(objects[0].units.as_deref(), Some("62"));
-    assert_eq!(objects[0].present_value, Some(TelemetryValue::Number(72.0)));
+    assert_eq!(points[0].units.as_deref(), Some("62"));
+    assert_eq!(points[0].value, Some(TelemetryValue::Number(72.0)));
 
-    server.await.unwrap();
+    assert_eq!(server.await.unwrap(), 1, "browse must try the batch first");
     client.stop().await.unwrap();
 }
 
@@ -500,6 +517,23 @@ async fn send_rpm_ack(
         ack_buf,
     )
     .await;
+}
+
+async fn send_reject(
+    server_net: &mut NetworkLayer<BipTransport>,
+    destination_mac: &[u8],
+    invoke_id: u8,
+) {
+    let pdu = Apdu::Reject(RejectPdu {
+        invoke_id,
+        reject_reason: RejectReason::UNRECOGNIZED_SERVICE,
+    });
+    let mut buf = BytesMut::new();
+    encode_apdu(&mut buf, &pdu).unwrap();
+    server_net
+        .send_apdu(&buf, destination_mac, false, NetworkPriority::Normal)
+        .await
+        .unwrap();
 }
 
 async fn send_complex_ack(

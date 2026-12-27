@@ -1,6 +1,7 @@
 //! Protocol-agnostic core of the generic republisher (MQTT/TLS publishing, config model, worker, and the `gui`-feature iced GUI); protocols plug in via [`RepublishProtocol`]/[`RepublishRegistry`].
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
+pub mod addressing;
 #[cfg(feature = "gui")]
 pub mod app;
 pub mod checksum;

@@ -13,6 +13,8 @@ use iced::{window, Alignment, Element, Font, Length, Size, Subscription, Task, T
 use proto_api::{Capabilities, DiscoveryKind, FieldKind, FieldSpec};
 
 use crate::config::{self, AppConfig, PayloadFormat, UiTheme};
+use crate::defaults::POLL_INTERVAL_SECS;
+use crate::import::point_from_discovered;
 use crate::log::{LogBuffer, LogLevel};
 use crate::model::{
     json_scalar, DiscoveredDevice, DiscoveredPoint, PointConfig, PointIdentity, PointSample,
@@ -185,7 +187,7 @@ impl RepublisherApp {
             protocol_ids,
             config,
             config_path,
-            page: initial_page(),
+            page: Page::Overview,
             status,
             conn_values,
             interfaces,
@@ -196,7 +198,7 @@ impl RepublisherApp {
             pe_device_key: String::new(),
             pe_addr_values: BTreeMap::new(),
             pe_tag: String::new(),
-            pe_poll: "10".to_string(),
+            pe_poll: POLL_INTERVAL_SECS.to_string(),
             pe_enabled: true,
             editing_index: None,
             mqtt_port_buf,
@@ -240,7 +242,7 @@ impl RepublisherApp {
     fn reset_point_editor(&mut self) {
         self.pe_device_key.clear();
         self.pe_tag.clear();
-        self.pe_poll = "10".to_string();
+        self.pe_poll = POLL_INTERVAL_SECS.to_string();
         self.pe_enabled = true;
         self.editing_index = None;
         self.pe_addr_values.clear();
@@ -480,16 +482,10 @@ impl RepublisherApp {
     }
 
     fn add_browsed_point(&mut self, index: usize) {
-        let Some(found) = self.browsed.get(index).cloned() else {
+        let Some(found) = self.browsed.get(index) else {
             return;
         };
-        let point = PointConfig {
-            enabled: true,
-            device_key: found.device_key,
-            addressing: found.addressing,
-            tag_path: found.suggested_tag_path,
-            poll_interval_secs: 10,
-        };
+        let point = point_from_discovered(found, POLL_INTERVAL_SECS);
         self.upsert_point(point);
         self.save_status(LogLevel::Info, "Added point from browse");
     }
@@ -529,7 +525,12 @@ impl RepublisherApp {
             device_key: self.pe_device_key.trim().to_string(),
             addressing,
             tag_path: self.pe_tag.trim().to_string(),
-            poll_interval_secs: self.pe_poll.trim().parse().unwrap_or(10).max(1),
+            poll_interval_secs: self
+                .pe_poll
+                .trim()
+                .parse()
+                .unwrap_or(POLL_INTERVAL_SECS)
+                .max(1),
         };
         if let Some(index) = self.editing_index {
             if index < self.config.points.len() {
@@ -1450,22 +1451,6 @@ impl RepublisherApp {
 }
 
 // ---- helpers ----
-
-fn initial_page() -> Page {
-    let name = std::env::var("REPUBLISHER_INITIAL_PAGE")
-        .or_else(|_| std::env::var("BACNET_REPUBLISHER_INITIAL_PAGE"))
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    match name.as_str() {
-        "overview" => Page::Overview,
-        "connect" | "discover" => Page::Connect,
-        "points" => Page::Points,
-        "republish" => Page::Republish,
-        "settings" => Page::Settings,
-        "logs" => Page::Logs,
-        _ => Page::Overview,
-    }
-}
 
 fn point_status_chip(status: Option<&PointStatus>) -> (&'static str, ChipKind) {
     match status {

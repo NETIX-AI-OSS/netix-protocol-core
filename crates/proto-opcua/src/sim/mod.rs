@@ -240,7 +240,6 @@ impl SimProtocol for OpcuaSimProtocol {
         let updater_cache = Arc::clone(&cache);
         let sim = Arc::clone(&ctx.sim);
         let cancel = ctx.cancel.clone();
-        let metrics = Arc::clone(&ctx.metrics);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(1));
             loop {
@@ -263,7 +262,6 @@ impl SimProtocol for OpcuaSimProtocol {
                     }
                 }
             }
-            let _ = metrics; // reserved for future per-read metrics
         });
 
         tokio::select! {

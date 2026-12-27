@@ -20,9 +20,10 @@ use bacnet_types::enums::{ObjectType, PropertyIdentifier};
 use bacnet_types::primitives::ObjectIdentifier;
 use futures_util::stream::{self, StreamExt};
 use proto_api::{Addressing, Capabilities};
+use republish_core::addressing::{get_non_blank_str, get_u32, get_u64};
 use republish_core::model::{
-    json_scalar, now_millis, BrowseOutcome, DiscoverOutcome, DiscoveredDevice, DiscoveredPoint,
-    PointConfig, PointFailure, PointSample, PollOutcome, RefreshOutcome,
+    now_millis, BrowseOutcome, DiscoverOutcome, DiscoveredDevice, DiscoveredPoint, PointConfig,
+    PointFailure, PointSample, PollOutcome, RefreshOutcome, TelemetryValue,
 };
 use republish_core::network::{ipv4_interfaces, NetworkInterface};
 use republish_core::RepublishProtocol;
@@ -144,37 +145,27 @@ fn conn_bool(conn: &Addressing, key: &str) -> bool {
     }
 }
 
-fn conn_str(conn: &Addressing, key: &str) -> Option<String> {
-    conn.get(key)
-        .map(json_scalar)
-        .filter(|s| !s.trim().is_empty())
-}
-
-fn conn_u64(conn: &Addressing, key: &str) -> Option<u64> {
-    match conn.get(key)? {
-        serde_json::Value::Number(n) => n.as_u64(),
-        serde_json::Value::String(s) => s.trim().parse().ok(),
-        _ => None,
-    }
-}
-
 fn parse_conn(conn: &Addressing, interfaces: &[NetworkInterface]) -> ConnCfg {
-    let interface = conn_str(conn, "interface")
+    let interface = get_non_blank_str(conn, "interface")
         .and_then(|s| s.parse::<Ipv4Addr>().ok())
         .or_else(|| interfaces.first().map(|i| i.addr))
         .unwrap_or(Ipv4Addr::UNSPECIFIED);
-    let port = conn_u64(conn, "port").unwrap_or(0) as u16;
-    let broadcast = conn_str(conn, "broadcast_address")
+    let port = get_u64(conn, "port").unwrap_or(0).min(u16::MAX as u64) as u16;
+    let broadcast = get_non_blank_str(conn, "broadcast_address")
         .and_then(|s| s.parse::<Ipv4Addr>().ok())
         .unwrap_or(Ipv4Addr::BROADCAST);
-    let bbmd = conn_str(conn, "bbmd_address")
+    let bbmd = get_non_blank_str(conn, "bbmd_address")
         .and_then(|s| s.parse::<Ipv4Addr>().ok())
         .map(|address| BbmdCfg {
             address,
-            port: conn_u64(conn, "bbmd_port").unwrap_or(47808) as u16,
-            ttl_secs: conn_u64(conn, "bbmd_ttl_secs").unwrap_or(300) as u16,
+            port: get_u64(conn, "bbmd_port")
+                .unwrap_or(47808)
+                .min(u16::MAX as u64) as u16,
+            ttl_secs: get_u64(conn, "bbmd_ttl_secs")
+                .unwrap_or(300)
+                .min(u16::MAX as u64) as u16,
         });
-    let bind_failure_policy = match conn_str(conn, "bind_failure_policy")
+    let bind_failure_policy = match get_non_blank_str(conn, "bind_failure_policy")
         .unwrap_or_else(|| "skip".into())
         .to_ascii_lowercase()
         .as_str()
@@ -189,9 +180,9 @@ fn parse_conn(conn: &Addressing, interfaces: &[NetworkInterface]) -> ConnCfg {
         port,
         broadcast,
         bbmd,
-        discovery_window_ms: conn_u64(conn, "discovery_window_ms").unwrap_or(3000),
-        apdu_timeout_ms: conn_u64(conn, "apdu_timeout_ms").unwrap_or(2000),
-        poll_concurrency: conn_u64(conn, "poll_concurrency").unwrap_or(8) as usize,
+        discovery_window_ms: get_u64(conn, "discovery_window_ms").unwrap_or(3000),
+        apdu_timeout_ms: get_u64(conn, "apdu_timeout_ms").unwrap_or(2000),
+        poll_concurrency: get_u64(conn, "poll_concurrency").unwrap_or(8) as usize,
     }
 }
 
@@ -491,6 +482,7 @@ async fn scan_objects(
         });
     }
 
+    // Same order as the values unpacked for each object below.
     let metadata_props = [
         PropertyIdentifier::OBJECT_NAME,
         PropertyIdentifier::DESCRIPTION,
@@ -516,7 +508,7 @@ async fn scan_objects(
             })
             .collect::<Vec<_>>();
 
-        match client
+        let batch = match client
             .read_property_multiple_from_device(device_instance, specs)
             .await
         {
@@ -531,98 +523,59 @@ async fn scan_objects(
                         }
                     }
                 }
-                for entry in chunk {
-                    let props = by_object.get(&entry.object_identifier);
-                    let name = props
-                        .and_then(|p| p.get(&PropertyIdentifier::OBJECT_NAME))
-                        .and_then(|v| decode_scalar_value(v).ok())
-                        .map(|v| v.to_string())
-                        .filter(|v| !v.trim().is_empty());
-                    let description = props
-                        .and_then(|p| p.get(&PropertyIdentifier::DESCRIPTION))
-                        .and_then(|v| decode_scalar_value(v).ok())
-                        .map(|v| v.to_string())
-                        .filter(|v| !v.trim().is_empty());
-                    let units = props
-                        .and_then(|p| p.get(&PropertyIdentifier::UNITS))
-                        .and_then(|v| decode_scalar_value(v).ok())
-                        .map(|v| v.to_string())
-                        .filter(|v| !v.trim().is_empty());
-                    let present = props
-                        .and_then(|p| p.get(&PropertyIdentifier::PRESENT_VALUE))
-                        .and_then(|v| decode_scalar_value(v).ok());
-                    points.push(discovered_point_from_object(
-                        dev_key,
-                        device_instance,
-                        entry.object_type,
-                        entry.object_instance,
-                        ScannedMetadata {
-                            name,
-                            description,
-                            units,
-                            present,
-                        },
-                    ));
-                }
+                Some(by_object)
             }
             Err(error) => {
                 warnings.push(format!(
                     "RPM failed for device {device_instance} browse chunk; used fallback: {error:#}"
                 ));
-                for entry in chunk {
-                    let object_identifier = entry.object_identifier;
-                    let name = read_scalar(
-                        client,
-                        device_instance,
-                        object_identifier,
-                        PropertyIdentifier::OBJECT_NAME,
-                    )
-                    .await
-                    .map(|v| v.to_string())
-                    .filter(|v| !v.trim().is_empty());
-                    let description = read_scalar(
-                        client,
-                        device_instance,
-                        object_identifier,
-                        PropertyIdentifier::DESCRIPTION,
-                    )
-                    .await
-                    .map(|v| v.to_string())
-                    .filter(|v| !v.trim().is_empty());
-                    let units = read_scalar(
-                        client,
-                        device_instance,
-                        object_identifier,
-                        PropertyIdentifier::UNITS,
-                    )
-                    .await
-                    .map(|v| v.to_string())
-                    .filter(|v| !v.trim().is_empty());
-                    let present = read_scalar(
-                        client,
-                        device_instance,
-                        object_identifier,
-                        PropertyIdentifier::PRESENT_VALUE,
-                    )
-                    .await;
-                    points.push(discovered_point_from_object(
-                        dev_key,
-                        device_instance,
-                        entry.object_type,
-                        entry.object_instance,
-                        ScannedMetadata {
-                            name,
-                            description,
-                            units,
-                            present,
-                        },
-                    ));
-                }
+                None
             }
+        };
+
+        for entry in chunk {
+            let [name, description, units, present] = match &batch {
+                Some(by_object) => {
+                    let props = by_object.get(&entry.object_identifier);
+                    metadata_props.map(|property| {
+                        props
+                            .and_then(|p| p.get(&property))
+                            .and_then(|v| decode_scalar_value(v).ok())
+                    })
+                }
+                None => {
+                    let mut values: [Option<TelemetryValue>; 4] = Default::default();
+                    for (value, property) in values.iter_mut().zip(metadata_props) {
+                        *value =
+                            read_scalar(client, device_instance, entry.object_identifier, property)
+                                .await;
+                    }
+                    values
+                }
+            };
+            points.push(discovered_point_from_object(
+                dev_key,
+                device_instance,
+                entry.object_type,
+                entry.object_instance,
+                ScannedMetadata {
+                    name: text(name),
+                    description: text(description),
+                    units: text(units),
+                    present,
+                },
+            ));
         }
     }
 
     Ok(BrowseOutcome { points, warnings })
+}
+
+/// A metadata value as text, with a blank treated as absent.
+fn text(value: Option<TelemetryValue>) -> Option<String> {
+    value
+        .map(|v| v.to_string())
+        .filter(|v| !v.trim().is_empty())
 }
 
 fn object_list_truncation_warning(count: usize) -> Option<String> {
@@ -635,7 +588,7 @@ struct ScannedMetadata {
     name: Option<String>,
     description: Option<String>,
     units: Option<String>,
-    present: Option<republish_core::TelemetryValue>,
+    present: Option<TelemetryValue>,
 }
 
 fn discovered_point_from_object(
@@ -678,7 +631,7 @@ pub(crate) async fn read_scalar(
     device_instance: u32,
     object_identifier: ObjectIdentifier,
     property_identifier: PropertyIdentifier,
-) -> Option<republish_core::TelemetryValue> {
+) -> Option<TelemetryValue> {
     client
         .read_property_from_device(
             device_instance,
@@ -698,31 +651,18 @@ struct PollRequest {
     property_identifier: PropertyIdentifier,
 }
 
-fn addr_str(point: &PointConfig, key: &str) -> Option<String> {
-    point
-        .addressing
-        .get(key)
-        .map(json_scalar)
-        .filter(|s| !s.trim().is_empty())
-}
-
-fn addr_u32(point: &PointConfig, key: &str) -> Option<u32> {
-    match point.addressing.get(key)? {
-        serde_json::Value::Number(n) => n.as_u64().map(|v| v as u32),
-        serde_json::Value::String(s) => s.trim().parse().ok(),
-        _ => None,
-    }
-}
-
 impl PollRequest {
     fn from_point(point: PointConfig) -> Result<Self> {
-        let device_instance = addr_u32(&point, "device_instance")
-            .ok_or_else(|| anyhow!("missing device_instance"))?;
-        let type_text = addr_str(&point, "object_type").unwrap_or_default();
+        let device_instance = get_u32(&point.addressing, "device_instance")
+            .ok_or_else(|| anyhow!("missing or invalid device_instance"))?;
+        let type_text = get_non_blank_str(&point.addressing, "object_type").unwrap_or_default();
         let object_type = object_type_from_text(&type_text)
             .ok_or_else(|| anyhow!("unknown object type '{type_text}'"))?;
-        let object_instance = addr_u32(&point, "object_instance").unwrap_or(0);
-        let prop_text = addr_str(&point, "property").unwrap_or_else(|| "present_value".into());
+        let object_instance =
+            u32::try_from(get_u64(&point.addressing, "object_instance").unwrap_or(0))
+                .context("invalid object_instance")?;
+        let prop_text = get_non_blank_str(&point.addressing, "property")
+            .unwrap_or_else(|| "present_value".into());
         let property_identifier = property_identifier_from_text(&prop_text)
             .ok_or_else(|| anyhow!("unknown property '{prop_text}'"))?;
         let object_identifier = ObjectIdentifier::new(object_type, object_instance)
@@ -790,7 +730,7 @@ pub(crate) async fn poll_with_client(
     })
 }
 
-fn sample(point: &PointConfig, value: republish_core::TelemetryValue) -> PointSample {
+fn sample(point: &PointConfig, value: TelemetryValue) -> PointSample {
     PointSample {
         point: point.clone(),
         value,
@@ -873,6 +813,57 @@ async fn read_group_individual(
         }
     }
     (samples, failures)
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn map(entries: &[(&str, serde_json::Value)]) -> Addressing {
+        entries
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn parse_conn_clamps_numbers_above_u16() {
+        let cfg = parse_conn(
+            &map(&[
+                ("port", json!(65536 + 47808)),
+                ("bbmd_address", json!("192.0.2.1")),
+                ("bbmd_port", json!(65536 + 47808)),
+                ("bbmd_ttl_secs", json!(65536)),
+            ]),
+            &[],
+        );
+        let bbmd = cfg.bbmd.unwrap();
+        assert_eq!(
+            (cfg.port, bbmd.port, bbmd.ttl_secs),
+            (u16::MAX, u16::MAX, u16::MAX)
+        );
+    }
+
+    #[test]
+    fn poll_request_rejects_instances_above_u32() {
+        let request = |device: serde_json::Value, object: serde_json::Value| {
+            PollRequest::from_point(PointConfig {
+                addressing: map(&[
+                    ("device_instance", device),
+                    ("object_type", json!("analog-input")),
+                    ("object_instance", object),
+                ]),
+                ..PointConfig::default()
+            })
+        };
+        let above = u64::from(u32::MAX) + 6;
+        assert!(request(json!(5), json!(5)).is_ok());
+        for value in [json!(above), json!(above.to_string())] {
+            assert!(request(value.clone(), json!(5)).is_err(), "device {value}");
+            assert!(request(json!(5), value.clone()).is_err(), "object {value}");
+        }
+    }
 }
 
 #[cfg(test)]

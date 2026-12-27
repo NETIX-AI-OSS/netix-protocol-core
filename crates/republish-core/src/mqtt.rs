@@ -1,5 +1,4 @@
 use crate::config::MqttConfig;
-use crate::model::{PointSample, PublishStats};
 use anyhow::{anyhow, Context, Result};
 use rumqttc::{
     AsyncClient, ConnectReturnCode, Event, MqttOptions, Packet, PublishOptions, QoS,
@@ -148,13 +147,16 @@ impl ConnectionState {
         }
     }
 
-    #[cfg(test)]
-    fn connection_fatal_error_for_test(&self) -> Option<String> {
-        if self.fatal.load(Ordering::Relaxed) {
-            self.last_error.lock().ok().and_then(|value| value.clone())
-        } else {
-            None
-        }
+    fn last_error(&self) -> Option<String> {
+        self.last_error.lock().ok().and_then(|value| value.clone())
+    }
+
+    /// The last error while the broker's rejection is in force; `None` while healthy or only transiently down.
+    fn fatal_error(&self) -> Option<String> {
+        self.fatal
+            .load(Ordering::Relaxed)
+            .then(|| self.last_error())
+            .flatten()
     }
 }
 
@@ -259,57 +261,6 @@ impl RumqttPublisher {
             )
             .map_err(|error| anyhow!("failed to enqueue MQTT publish to {topic}: {error}"))
     }
-
-    pub fn enqueue_samples(
-        &mut self,
-        config: &MqttConfig,
-        samples: &[PointSample],
-    ) -> PublishStats {
-        let mut stats = PublishStats::empty();
-        for sample in samples {
-            stats.queued += 1;
-            // as_json_value() yields a serde_json::Value; serializing one is infallible.
-            let payload = serde_json::to_vec(&sample.value.as_json_value())
-                .expect("serde_json::Value always serializes");
-            match self.enqueue(&sample.topic, payload, config.retain) {
-                Ok(()) => stats.published += 1,
-                Err(error) => stats.record_failure(error.to_string()),
-            }
-        }
-
-        stats.reconnects = self.reconnect_count();
-        stats.acked = self.acked_count();
-        if stats.last_error.is_none() {
-            stats.last_error = self.last_connection_error();
-        }
-        stats
-    }
-
-    pub fn reconnect_count(&self) -> usize {
-        self.state.reconnects.load(Ordering::Relaxed)
-    }
-
-    /// Running total of broker-confirmed QoS 1 deliveries (PubAcks); the honest "delivered" counter, distinct from local enqueue attempts.
-    pub fn acked_count(&self) -> usize {
-        self.state.acked.load(Ordering::Relaxed)
-    }
-
-    pub fn last_connection_error(&self) -> Option<String> {
-        self.state
-            .last_error
-            .lock()
-            .ok()
-            .and_then(|value| value.clone())
-    }
-
-    /// A human message when the broker has rejected the connection (fatal, non-self-healing); `None` while healthy or only transiently down.
-    pub fn connection_fatal_error(&self) -> Option<String> {
-        if self.state.fatal.load(Ordering::Relaxed) {
-            self.last_connection_error()
-        } else {
-            None
-        }
-    }
 }
 
 impl Drop for RumqttPublisher {
@@ -329,7 +280,6 @@ impl MqttPublisher for RumqttPublisher {
         Box::pin(async move { self.enqueue(topic, payload, retain) })
     }
 
-    // Trait accessors read the same state as inherent methods; values match.
     fn reconnect_count(&self) -> usize {
         self.state.reconnects.load(Ordering::Relaxed)
     }
@@ -339,49 +289,12 @@ impl MqttPublisher for RumqttPublisher {
     }
 
     fn last_connection_error(&self) -> Option<String> {
-        self.state
-            .last_error
-            .lock()
-            .ok()
-            .and_then(|value| value.clone())
+        self.state.last_error()
     }
 
     fn connection_fatal_error(&self) -> Option<String> {
-        if self.state.fatal.load(Ordering::Relaxed) {
-            self.state
-                .last_error
-                .lock()
-                .ok()
-                .and_then(|value| value.clone())
-        } else {
-            None
-        }
+        self.state.fatal_error()
     }
-}
-
-pub async fn publish_samples<P: MqttPublisher + Send>(
-    publisher: &mut P,
-    config: &MqttConfig,
-    samples: &[PointSample],
-) -> PublishStats {
-    let mut stats = PublishStats::empty();
-
-    for sample in samples {
-        stats.queued += 1;
-        // as_json_value() yields a serde_json::Value; serializing one is infallible.
-        let payload = serde_json::to_vec(&sample.value.as_json_value())
-            .expect("serde_json::Value always serializes");
-
-        match publisher
-            .publish(&sample.topic, payload, config.retain)
-            .await
-        {
-            Ok(()) => stats.published += 1,
-            Err(error) => stats.record_failure(error.to_string()),
-        }
-    }
-
-    stats
 }
 
 pub async fn publish_health<P: MqttPublisher + Send>(
@@ -510,7 +423,6 @@ fn load_private_key(
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::model::{PointConfig, TelemetryValue};
 
     async fn read_wire_packet<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> (u8, Vec<u8>) {
         use tokio::io::AsyncReadExt;
@@ -650,7 +562,6 @@ mod tests {
     #[derive(Default)]
     struct FakePublisher {
         calls: Vec<(String, Vec<u8>, bool)>,
-        fail: bool,
     }
 
     impl MqttPublisher for FakePublisher {
@@ -661,36 +572,10 @@ mod tests {
             retain: bool,
         ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
             Box::pin(async move {
-                if self.fail {
-                    anyhow::bail!("publish failed");
-                }
                 self.calls.push((topic.to_string(), payload, retain));
                 Ok(())
             })
         }
-    }
-
-    #[tokio::test]
-    async fn publishes_json_scalars_with_retain_flag() {
-        let mut publisher = FakePublisher::default();
-        let config = MqttConfig {
-            retain: true,
-            ..MqttConfig::default()
-        };
-        let sample = PointSample {
-            point: PointConfig::default(),
-            value: TelemetryValue::Number(22.5),
-            topic: "Netix/Site/AHU1/Temp".to_string(),
-            timestamp_ms: 1,
-        };
-
-        let stats = publish_samples(&mut publisher, &config, &[sample]).await;
-
-        assert_eq!(stats.queued, 1);
-        assert_eq!(stats.published, 1);
-        assert_eq!(publisher.calls[0].0, "Netix/Site/AHU1/Temp");
-        assert_eq!(publisher.calls[0].1, b"22.5");
-        assert!(publisher.calls[0].2);
     }
 
     #[tokio::test]
@@ -763,7 +648,7 @@ mod tests {
             assert!(!state.connected.load(Ordering::Relaxed), "{code:?}");
             assert_eq!(state.reconnects.load(Ordering::Relaxed), 0, "{code:?}");
             assert!(state.fatal.load(Ordering::Relaxed), "{code:?}");
-            let fatal = state.connection_fatal_error_for_test().unwrap();
+            let fatal = state.fatal_error().unwrap();
             assert!(
                 fatal.contains("MQTT broker refused the connection"),
                 "{fatal}"
@@ -774,7 +659,7 @@ mod tests {
             state.record_connack(ConnectReturnCode::Success);
             assert!(state.connected.load(Ordering::Relaxed));
             assert!(!state.fatal.load(Ordering::Relaxed));
-            assert!(state.connection_fatal_error_for_test().is_none());
+            assert!(state.fatal_error().is_none());
         }
 
         // Transient transport error increments reconnects and clears on Success.
@@ -836,7 +721,7 @@ mod tests {
         assert!(!state.connected.load(Ordering::Relaxed));
         // Reconnect counter increments on the connected -> disconnected transition only.
         assert_eq!(state.reconnects.load(Ordering::Relaxed), 1);
-        assert!(state.connection_fatal_error_for_test().is_none());
+        assert!(state.fatal_error().is_none());
 
         // Rejected CONNACK latches fatal error.
         let bad_connack = Event::Incoming(Packet::ConnAck(rumqttc::ConnAck {
@@ -844,35 +729,7 @@ mod tests {
             code: ConnectReturnCode::NotAuthorized,
         }));
         assert!(apply_poll(&state, &mut err_backoff, Ok(bad_connack)).is_none());
-        assert!(state
-            .connection_fatal_error_for_test()
-            .unwrap()
-            .contains("not authorized"));
-    }
-
-    #[tokio::test]
-    async fn failed_publish_updates_counters() {
-        let mut publisher = FakePublisher {
-            fail: true,
-            ..FakePublisher::default()
-        };
-        let sample = PointSample {
-            point: PointConfig::default(),
-            value: TelemetryValue::Text("active".to_string()),
-            topic: "Netix/Site/AHU1/mode".to_string(),
-            timestamp_ms: 1,
-        };
-
-        let stats = publish_samples(&mut publisher, &MqttConfig::default(), &[sample]).await;
-
-        assert_eq!(stats.queued, 1);
-        assert_eq!(stats.published, 0);
-        assert_eq!(stats.failed, 1);
-        assert!(stats
-            .last_error
-            .as_deref()
-            .unwrap()
-            .contains("publish failed"));
+        assert!(state.fatal_error().unwrap().contains("not authorized"));
     }
 
     fn write_test_tls_material(
@@ -1090,15 +947,6 @@ mod tests {
         );
     }
 
-    fn test_sample(topic: &str) -> PointSample {
-        PointSample {
-            point: PointConfig::default(),
-            value: TelemetryValue::Number(1.0),
-            topic: topic.to_string(),
-            timestamp_ms: 1,
-        }
-    }
-
     #[tokio::test]
     async fn rumqtt_publisher_enqueues_without_a_broker_and_reports_counters() {
         // Unreachable broker: loop stays in backoff; try_publish only enqueues.
@@ -1106,7 +954,6 @@ mod tests {
             host: "127.0.0.1".to_string(),
             port: 1,
             use_tls: false,
-            retain: true,
             // Non-empty credentials exercise the set_credentials path in new().
             username: Some("edge".to_string()),
             password: Some("secret".to_string()),
@@ -1118,26 +965,19 @@ mod tests {
         assert_eq!(publisher.acked_count(), 0);
         assert!(publisher.connection_fatal_error().is_none());
 
-        let samples = [test_sample("Netix/A"), test_sample("Netix/B")];
-        let stats = publisher.enqueue_samples(&cfg, &samples);
-        assert_eq!(stats.queued, 2);
-        assert_eq!(stats.published, 2);
-        assert_eq!(stats.failed, 0);
-        assert_eq!(stats.acked, 0);
-        assert_eq!(stats.reconnects, 0);
-
-        // Direct enqueue via the trait succeeds too (channel has room).
-        MqttPublisher::publish(&mut publisher, "Netix/C", b"1".to_vec(), false)
-            .await
-            .unwrap();
-        MqttPublisher::publish(&mut publisher, "Netix/D", b"1".to_vec(), true)
-            .await
-            .unwrap();
+        for retain in [false, true] {
+            publisher
+                .publish("Netix/A", b"1".to_vec(), retain)
+                .await
+                .unwrap();
+        }
+        // Queued locally is not delivered.
+        assert_eq!(publisher.acked_count(), 0);
         // Drop aborts the background task.
     }
 
     #[tokio::test]
-    async fn connection_fatal_error_surfaces_via_inherent_and_trait_methods() {
+    async fn connection_fatal_error_surfaces_a_rejection_and_defaults_to_none() {
         let cfg = MqttConfig {
             host: "127.0.0.1".to_string(),
             port: 1,
@@ -1146,18 +986,13 @@ mod tests {
         };
         let publisher = RumqttPublisher::new(&cfg).unwrap();
         assert!(publisher.connection_fatal_error().is_none());
-        assert!(MqttPublisher::connection_fatal_error(&publisher).is_none());
 
         publisher.state.record_fatal("bad username or password");
         assert_eq!(
             publisher.connection_fatal_error().as_deref(),
             Some("bad username or password")
         );
-        assert_eq!(
-            MqttPublisher::connection_fatal_error(&publisher).as_deref(),
-            Some("bad username or password")
-        );
-        assert!(MqttPublisher::connection_fatal_error(&FakePublisher::default()).is_none());
+        assert!(FakePublisher::default().connection_fatal_error().is_none());
     }
 
     #[tokio::test]
@@ -1186,7 +1021,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn enqueue_samples_counts_failures_when_outbound_channel_is_full() {
+    async fn publish_fails_when_outbound_channel_is_full() {
         // No broker: channel never drains, so enqueue past capacity fails fast.
         let cfg = MqttConfig {
             host: "127.0.0.1".to_string(),
@@ -1197,21 +1032,22 @@ mod tests {
         let mut publisher = RumqttPublisher::new(&cfg).unwrap();
 
         let overflow = OUTBOUND_CHANNEL_CAPACITY + 500;
-        let samples: Vec<PointSample> = (0..overflow).map(|_| test_sample("Netix/Flood")).collect();
-        let stats = publisher.enqueue_samples(&cfg, &samples);
+        let mut errors = Vec::new();
+        for _ in 0..overflow {
+            if let Err(error) = publisher.publish("Netix/Flood", b"1".to_vec(), false).await {
+                errors.push(error.to_string());
+            }
+        }
 
-        assert_eq!(stats.queued, overflow);
-        assert_eq!(stats.published + stats.failed, overflow);
-        assert!(stats.failed > 0, "channel-full drops should be counted");
-        assert!(stats.published <= OUTBOUND_CHANNEL_CAPACITY);
         assert!(
-            stats
-                .last_error
-                .as_deref()
-                .unwrap()
-                .contains("failed to enqueue MQTT publish"),
-            "{:?}",
-            stats.last_error
+            errors.len() >= overflow - OUTBOUND_CHANNEL_CAPACITY,
+            "channel-full drops should be reported, got {}",
+            errors.len()
+        );
+        assert!(
+            errors[0].contains("failed to enqueue MQTT publish"),
+            "{}",
+            errors[0]
         );
     }
 }
