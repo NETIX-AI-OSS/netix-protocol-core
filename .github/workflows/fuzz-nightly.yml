@@ -22,7 +22,7 @@ jobs:
     name: Nightly libFuzzer (${{ matrix.target }})
     runs-on:
       group: e2e-worker
-      labels: [build-only]
+      labels: [build-heavy, X64]
     container: rust:1.96.0-bookworm
     timeout-minutes: 60
     strategy:
