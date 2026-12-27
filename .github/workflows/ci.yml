@@ -21,7 +21,7 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on:
       group: e2e-worker
-      labels: [build-only]
+      labels: [build-heavy]
     container: rust:bookworm
     timeout-minutes: 30
     steps:
@@ -57,7 +57,7 @@ jobs:
     name: Headless republish-core (no gui feature)
     runs-on:
       group: e2e-worker
-      labels: [build-only]
+      labels: [build-heavy]
     container: rust:bookworm
     timeout-minutes: 30
     steps:
@@ -94,7 +94,7 @@ jobs:
     name: Adapter feature permutations (${{ matrix.package }})
     runs-on:
       group: e2e-worker
-      labels: [build-only]
+      labels: [build-heavy]
     container: rust:bookworm
     timeout-minutes: 30
     strategy:
@@ -133,7 +133,7 @@ jobs:
     name: Workspace all-features
     runs-on:
       group: e2e-worker
-      labels: [build-only]
+      labels: [build-heavy]
     container: rust:bookworm
     # Cold ARM64 builds compile the GUI and every protocol adapter from scratch.
     timeout-minutes: 90
@@ -160,7 +160,7 @@ jobs:
     name: Fuzz target compile check
     runs-on:
       group: e2e-worker
-      labels: [build-only]
+      labels: [build-heavy]
     container: rust:bookworm
     timeout-minutes: 30
     steps:
@@ -180,7 +180,7 @@ jobs:
     name: Kani decoder proofs
     runs-on:
       group: e2e-worker
-      labels: [build-only]
+      labels: [build-heavy]
     # The ARM64 Kani release needs glibc 2.39 or newer.
     container: rust:trixie
     timeout-minutes: 45
@@ -205,7 +205,7 @@ jobs:
     name: LLVM coverage (republish-core 100% line gate)
     runs-on:
       group: e2e-worker
-      labels: [build-only]
+      labels: [build-heavy]
     container: rust:1.96.0-bookworm
     timeout-minutes: 45
     steps:
