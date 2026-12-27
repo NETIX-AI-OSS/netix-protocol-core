@@ -5,6 +5,8 @@ pub mod config;
 pub mod protocol;
 pub mod republisher_export;
 pub mod simulation;
+#[doc(hidden)]
+pub mod test_support;
 pub mod tui;
 
 pub use app::{

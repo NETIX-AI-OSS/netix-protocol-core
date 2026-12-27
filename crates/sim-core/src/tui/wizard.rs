@@ -10,8 +10,9 @@ use crate::config::minimal::{MinimalConfigOptions, PresetSize};
 use crate::config::SimulatorConfig;
 use crate::tui::{Modal, TuiState};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WizardField {
+    #[default]
     BuildingName,
     Location,
     Size,
@@ -22,33 +23,12 @@ pub(crate) enum WizardField {
     Save,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct WizardState {
-    pub building_name: String,
-    pub location: String,
-    pub size: PresetSize,
-    pub include_plant: bool,
-    pub include_ahus: bool,
-    pub include_vavs: bool,
-    pub include_meters: bool,
+    /// The options being edited; an erased location stays `Some("")` until save.
+    pub options: MinimalConfigOptions,
     pub selected: WizardField,
     pub editing_text: bool,
-}
-
-impl WizardState {
-    pub fn default() -> Self {
-        Self {
-            building_name: "Custom Building".to_string(),
-            location: String::new(),
-            size: PresetSize::Small,
-            include_plant: true,
-            include_ahus: true,
-            include_vavs: true,
-            include_meters: false,
-            selected: WizardField::BuildingName,
-            editing_text: false,
-        }
-    }
 }
 
 pub fn draw(f: &mut Frame, area: ratatui::layout::Rect, wizard: &WizardState) {
@@ -58,7 +38,8 @@ pub fn draw(f: &mut Frame, area: ratatui::layout::Rect, wizard: &WizardState) {
         .margin(1)
         .split(area);
 
-    let size_label = match wizard.size {
+    let options = &wizard.options;
+    let size_label = match options.size {
         PresetSize::Small => "Small",
         PresetSize::Medium => "Medium",
     };
@@ -66,17 +47,17 @@ pub fn draw(f: &mut Frame, area: ratatui::layout::Rect, wizard: &WizardState) {
     let fields = [
         (
             WizardField::BuildingName,
-            format!("Building name: {}", wizard.building_name),
+            format!("Building name: {}", options.building_name),
         ),
         (
             WizardField::Location,
             format!(
                 "Location (optional): {}",
-                if wizard.location.is_empty() {
-                    "N/A".to_string()
-                } else {
-                    wizard.location.clone()
-                }
+                options
+                    .location
+                    .as_deref()
+                    .filter(|location| !location.is_empty())
+                    .unwrap_or("N/A")
             ),
         ),
         (
@@ -87,22 +68,22 @@ pub fn draw(f: &mut Frame, area: ratatui::layout::Rect, wizard: &WizardState) {
             WizardField::Plant,
             format!(
                 "Central plant: {}",
-                if wizard.include_plant { "yes" } else { "no" }
+                if options.include_plant { "yes" } else { "no" }
             ),
         ),
         (
             WizardField::Ahus,
-            format!("AHUs: {}", if wizard.include_ahus { "yes" } else { "no" }),
+            format!("AHUs: {}", if options.include_ahus { "yes" } else { "no" }),
         ),
         (
             WizardField::Vavs,
-            format!("VAVs: {}", if wizard.include_vavs { "yes" } else { "no" }),
+            format!("VAVs: {}", if options.include_vavs { "yes" } else { "no" }),
         ),
         (
             WizardField::Meters,
             format!(
                 "Meters: {}",
-                if wizard.include_meters { "yes" } else { "no" }
+                if options.include_meters { "yes" } else { "no" }
             ),
         ),
         (WizardField::Save, "Save config".to_string()),
@@ -160,16 +141,18 @@ pub fn handle_key(
             KeyCode::Enter => wizard.editing_text = false,
             KeyCode::Backspace => match wizard.selected {
                 WizardField::BuildingName => {
-                    wizard.building_name.pop();
+                    wizard.options.building_name.pop();
                 }
                 WizardField::Location => {
-                    wizard.location.pop();
+                    if let Some(location) = &mut wizard.options.location {
+                        location.pop();
+                    }
                 }
                 _ => {}
             },
             KeyCode::Char(c) => match wizard.selected {
-                WizardField::BuildingName => wizard.building_name.push(c),
-                WizardField::Location => wizard.location.push(c),
+                WizardField::BuildingName => wizard.options.building_name.push(c),
+                WizardField::Location => wizard.options.location.get_or_insert_default().push(c),
                 _ => {}
             },
             _ => {}
@@ -185,19 +168,8 @@ pub fn handle_key(
         KeyCode::Enter => match wizard.selected {
             WizardField::BuildingName | WizardField::Location => wizard.editing_text = true,
             WizardField::Save => {
-                let opts = MinimalConfigOptions {
-                    building_name: wizard.building_name.clone(),
-                    location: if wizard.location.is_empty() {
-                        None
-                    } else {
-                        Some(wizard.location.clone())
-                    },
-                    size: wizard.size,
-                    include_plant: wizard.include_plant,
-                    include_ahus: wizard.include_ahus,
-                    include_vavs: wizard.include_vavs,
-                    include_meters: wizard.include_meters,
-                };
+                let mut opts = wizard.options.clone();
+                opts.location = opts.location.filter(|location| !location.is_empty());
                 let cfg = SimulatorConfig::from_minimal(&opts)?;
                 SimulatorConfig::write_config(&ctx.meta.config_path, &cfg)?;
                 ctx.log
@@ -212,17 +184,18 @@ pub fn handle_key(
 }
 
 fn toggle_field(wizard: &mut WizardState) {
+    let options = &mut wizard.options;
     match wizard.selected {
         WizardField::Size => {
-            wizard.size = match wizard.size {
+            options.size = match options.size {
                 PresetSize::Small => PresetSize::Medium,
                 PresetSize::Medium => PresetSize::Small,
             };
         }
-        WizardField::Plant => wizard.include_plant = !wizard.include_plant,
-        WizardField::Ahus => wizard.include_ahus = !wizard.include_ahus,
-        WizardField::Vavs => wizard.include_vavs = !wizard.include_vavs,
-        WizardField::Meters => wizard.include_meters = !wizard.include_meters,
+        WizardField::Plant => options.include_plant = !options.include_plant,
+        WizardField::Ahus => options.include_ahus = !options.include_ahus,
+        WizardField::Vavs => options.include_vavs = !options.include_vavs,
+        WizardField::Meters => options.include_meters = !options.include_meters,
         _ => {}
     }
 }
@@ -250,5 +223,62 @@ fn prev_field(field: WizardField) -> WizardField {
         WizardField::Vavs => WizardField::Ahus,
         WizardField::Meters => WizardField::Vavs,
         WizardField::Save => WizardField::Meters,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use tokio::sync::Mutex;
+
+    use super::*;
+    use crate::app::snapshot::build_snapshot;
+    use crate::app::{AppLog, AppMeta, AppMetrics};
+    use crate::Simulation;
+
+    /// Presses `keys` in a fresh wizard, saves, and returns the written config.
+    async fn save_after(tag: &str, keys: &[KeyCode]) -> SimulatorConfig {
+        let dir = std::env::temp_dir().join(format!("wizard-{tag}-{}", std::process::id()));
+        let simulation = Simulation::new(&SimulatorConfig::load_default_embedded().unwrap());
+        let ctx = AppContext {
+            meta: AppMeta {
+                building_name: "T".into(),
+                config_path: dir.join("config.yaml"),
+                protocol_label: String::new(),
+                started_at: Instant::now(),
+            },
+            simulation: Arc::new(Mutex::new(simulation.unwrap())),
+            metrics: Arc::new(AppMetrics::new()),
+            log: Arc::new(AppLog::new()),
+        };
+        let snapshot = build_snapshot(&ctx.meta, &ctx.simulation, &ctx.metrics, vec![]).await;
+        let mut state = TuiState::new(snapshot);
+        for key in keys {
+            handle_key(&mut state, *key, &ctx).unwrap();
+        }
+        state.wizard.selected = WizardField::Save;
+        handle_key(&mut state, KeyCode::Enter, &ctx).unwrap();
+        assert!(state.modal == Modal::PostSave);
+        let cfg = SimulatorConfig::load_from_file(ctx.meta.config_path.to_str().unwrap()).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        cfg
+    }
+
+    #[tokio::test]
+    async fn untouched_wizard_saves_the_minimal_defaults_without_a_location() {
+        let cfg = save_after("defaults", &[]).await;
+        assert_eq!(cfg.building.name, "Custom Building");
+        assert_eq!(cfg.building.location, None);
+    }
+
+    #[tokio::test]
+    async fn typed_location_is_saved_and_an_erased_one_is_omitted() {
+        use KeyCode::{Backspace, Char, Down, Enter};
+        let typed = save_after("typed", &[Down, Enter, Char('H'), Char('Q'), Enter]).await;
+        assert_eq!(typed.building.location.as_deref(), Some("HQ"));
+        let erased = save_after("erased", &[Down, Enter, Char('H'), Backspace, Enter]).await;
+        assert_eq!(erased.building.location, None);
     }
 }

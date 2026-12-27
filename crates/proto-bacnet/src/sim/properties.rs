@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use bacnet_rs::object::{ObjectIdentifier, ObjectType, PropertyIdentifier};
 use bacnet_rs::property::{self, PropertyValue};
 use bacnet_rs::service::{ReadPropertyRequest, ReadPropertyResponse};
@@ -8,7 +6,7 @@ use sim_core::Simulation;
 
 use crate::sim::registry::{DeviceEntry, PointEntry};
 
-use super::{MAX_APDU_LENGTH, MODEL_NAME, VENDOR_ID, VENDOR_NAME};
+use super::{MAX_APDU_LENGTH, MODEL_NAME, SEGMENTATION, VENDOR_ID, VENDOR_NAME};
 
 /// A lightweight description of a single property read operation.
 pub(crate) struct PropertyRead {
@@ -69,10 +67,6 @@ pub fn handle_read_property(
     Some(ack)
 }
 
-fn index_devices_by_id(devices: &[DeviceEntry]) -> HashMap<u32, &DeviceEntry> {
-    devices.iter().map(|d| (d.device_id, d)).collect()
-}
-
 pub(crate) fn resolve_property_read(
     read: &PropertyRead,
     devices: &[DeviceEntry],
@@ -82,8 +76,7 @@ pub(crate) fn resolve_property_read(
     let instance = read.object_identifier.instance;
 
     if object_type == ObjectType::Device {
-        let index = index_devices_by_id(devices);
-        let device = index.get(&instance)?;
+        let device = devices.iter().find(|d| d.device_id == instance)?;
         return read_device_property(device, read.property_identifier, read.property_array_index);
     }
 
@@ -136,8 +129,9 @@ fn read_device_property(
         PropertyIdentifier::MaxApduLengthAccepted => {
             Some(PropertyValue::Unsigned(MAX_APDU_LENGTH as u64))
         }
-        // 4 = NoSegmentation. Clients should chunk RPMs; the server does not segment.
-        PropertyIdentifier::SegmentationSupported => Some(PropertyValue::Enumerated(4)),
+        PropertyIdentifier::SegmentationSupported => {
+            Some(PropertyValue::Enumerated(SEGMENTATION as u32))
+        }
         _ => None,
     }
 }
@@ -178,49 +172,10 @@ mod tests {
     use super::*;
     use crate::sim::registry::build_device_registry;
     use bacnet_rs::object::ObjectType;
-    use sim_core::config::{
-        AssetInstanceSpec, AssetTemplate, BuildingConfig, IdPolicy, SeasonalityConfig,
-        SimulatorConfig, TemplatePointSpec, WeeklySchedule,
-    };
+    use sim_core::config::TemplatePointSpec;
     use sim_core::simulation::profiles::ProfileSpec;
+    use sim_core::test_support::single_device_config;
     use sim_core::Simulation;
-    use std::collections::HashMap;
-
-    fn single_device_config(points: Vec<TemplatePointSpec>) -> SimulatorConfig {
-        let mut templates = HashMap::new();
-        templates.insert(
-            "tpl".to_string(),
-            AssetTemplate {
-                description: String::new(),
-                points,
-            },
-        );
-        SimulatorConfig {
-            building: BuildingConfig {
-                name: "Test Building".into(),
-                location: None,
-                timezone: None,
-            },
-            seasonality: SeasonalityConfig {
-                weekly_schedule: WeeklySchedule {
-                    weekday_occupancy: vec![],
-                    weekend_occupancy: vec![],
-                },
-            },
-            id_policy: IdPolicy {
-                device_id_base: 1000,
-                per_template_block: 100,
-            },
-            templates,
-            instances: vec![AssetInstanceSpec {
-                template: "tpl".into(),
-                name_prefix: "DEV".into(),
-                zone: None,
-                count: 1,
-            }],
-            protocols: vec![],
-        }
-    }
 
     fn make_simulation_and_registry(
         points: Vec<TemplatePointSpec>,
@@ -296,7 +251,7 @@ mod tests {
         );
         assert_eq!(
             read(PropertyIdentifier::SegmentationSupported, None),
-            Some(PropertyValue::Enumerated(4))
+            Some(PropertyValue::Enumerated(3))
         );
         assert_eq!(
             read(PropertyIdentifier::ObjectIdentifier, None),
