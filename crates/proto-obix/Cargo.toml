@@ -47,3 +47,6 @@ required-features = ["aws-lc-rs"]
 [[test]]
 name = "republish_loopback"
 required-features = ["sim", "republish"]
+
+[lints]
+workspace = true

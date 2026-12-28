@@ -1,5 +1,6 @@
 //! Loopback: the oBIX republish adapter discovers, browses, and polls the oBIX simulator adapter over HTTP/XML.
 #![cfg(all(feature = "sim", feature = "republish"))]
+#![allow(clippy::unwrap_used)]
 
 use std::collections::HashMap;
 use std::sync::Arc;
