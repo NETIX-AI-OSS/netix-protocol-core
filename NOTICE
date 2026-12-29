@@ -36,3 +36,10 @@ Third-party components with different licenses
    Used by: crates/proto-obix (transitively via axum under the `sim` feature
    and dev-dependencies).
    License: MIT AND BSD-3-Clause.
+
+5. option-ext
+   Used by: crates/republish-core (transitively via directories -> dirs-sys).
+   License: MPL-2.0 (Mozilla Public License 2.0), a file-level copyleft license.
+   Depending on / linking this crate from this Apache-2.0 workspace is permitted
+   by the MPL-2.0. Modifications to the MPL-2.0 source files themselves would
+   need to be released under MPL-2.0, but this project does not modify them.
