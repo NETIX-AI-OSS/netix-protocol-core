@@ -86,7 +86,6 @@ jobs:
           cargo check --locked -p proto-bacnet --features republish
           cargo check --locked -p proto-modbus --features republish
           cargo check --locked -p proto-obix --features republish
-          cargo check --locked -p proto-opcua --features republish
 
   feature-matrix:
     # Fork pull requests never reach the self-hosted runners (CI-01).
@@ -100,7 +99,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        package: [proto-bacnet, proto-modbus, proto-obix, proto-opcua]
+        package: [proto-bacnet, proto-modbus, proto-obix]
     steps:
       - name: Install container build tools
         run: apt-get update && apt-get install -y --no-install-recommends cmake perl pkg-config

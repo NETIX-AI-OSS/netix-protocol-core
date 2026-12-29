@@ -7,16 +7,7 @@ This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 Third-party components with different licenses
 ------------------------------------------------------------------------------
 
-1. async-opcua (and its async-opcua-* sub-crates)
-   Used by: crates/proto-opcua (only when built with the `sim` or `republish`
-   feature; i.e. the OPC UA support consumed by the netix-simulator and
-   netix-republisher binaries).
-   License: MPL-2.0 (Mozilla Public License 2.0), a file-level copyleft license.
-   Depending on / linking these crates from this Apache-2.0 workspace is
-   permitted by the MPL-2.0. Modifications to the MPL-2.0 source files themselves
-   would need to be released under MPL-2.0, but this project does not modify them.
-
-2. bacnet-transport (vendored, patched)
+1. bacnet-transport (vendored, patched)
    Location: crates/proto-bacnet/vendor/bacnet-transport
    Origin: rusty-bacnet 0.15.0, commit 7b7eaa68c261f5706030316adc47974fffed4309.
    License: MIT (see crates/proto-bacnet/vendor/bacnet-transport/LICENSE).
@@ -30,18 +21,18 @@ Third-party components with different licenses
    Windows UDP receive error handling comes from the upstream 0.15 release.
    The netix-republisher binary repo vendors its own copy for its pinned protocol release.
 
-3. tokio-modbus
+2. tokio-modbus
    Used by: crates/proto-modbus (when built with the `republish` feature).
    License: MIT (see https://github.com/slowtec/tokio-modbus/blob/main/LICENSE).
    Depending on / linking this crate from this Apache-2.0 workspace is permitted
    by the MIT license.
 
-4. webpki-roots
+3. webpki-roots
    Used by: crates/proto-obix (transitively via reqwest `rustls-tls`).
    License: CDLA-Permissive-2.0 (Community Data License Agreement – Permissive,
    Version 2.0).
 
-5. matchit
+4. matchit
    Used by: crates/proto-obix (transitively via axum under the `sim` feature
    and dev-dependencies).
    License: MIT AND BSD-3-Clause.

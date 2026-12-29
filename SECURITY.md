@@ -1,6 +1,6 @@
 # Security Policy & Vulnerability Disclosure
 
-`netix-protocol-core` provides the shared industrial protocol codecs and adapters (`proto-bacnet`, `proto-modbus`, `proto-opcua`, `proto-api`, `republish-core`, `sim-core`) for the NETIX software stack.
+`netix-protocol-core` provides the shared industrial protocol codecs and adapters (`proto-bacnet`, `proto-modbus`, `proto-obix`, `proto-api`, `republish-core`, `sim-core`) for the NETIX software stack.
 
 ## Governance & Certifications
 
