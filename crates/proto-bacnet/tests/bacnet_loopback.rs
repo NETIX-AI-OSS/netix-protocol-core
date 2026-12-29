@@ -1,4 +1,5 @@
 //! In-process BACnet/IP loopback tests for the republish adapter: I-Am discovery, object scan, RPM poll, and RPM-timeout fallback.
+#![allow(clippy::unwrap_used)]
 
 use bacnet_client::client::BACnetClient;
 use bacnet_encoding::apdu::{

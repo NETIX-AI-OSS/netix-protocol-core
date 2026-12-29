@@ -171,7 +171,7 @@ impl SimProtocol for OpcuaSimProtocol {
                     );
                     cache
                         .write()
-                        .unwrap()
+                        .unwrap_or_else(|e| e.into_inner())
                         .insert(node_id.clone(), DataValue::new_now(variant));
                     points.push(PointRef {
                         node_id: node_id.clone(),
@@ -224,7 +224,7 @@ impl SimProtocol for OpcuaSimProtocol {
                 .add_read_callback(point.node_id.clone(), move |_, _, _| {
                     cache
                         .read()
-                        .unwrap()
+                        .unwrap_or_else(|e| e.into_inner())
                         .get(&node_id)
                         .cloned()
                         .ok_or(StatusCode::BadNodeIdUnknown)
@@ -255,7 +255,9 @@ impl SimProtocol for OpcuaSimProtocol {
                                 }
                             }
                         }
-                        let mut guard = updater_cache.write().unwrap();
+                        let mut guard = updater_cache
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner());
                         for (node_id, dv) in updates {
                             guard.insert(node_id, dv);
                         }

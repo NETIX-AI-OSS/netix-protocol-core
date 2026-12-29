@@ -8,3 +8,6 @@ description = "Protocol-neutral types shared by the generic simulator and republ
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[lints]
+workspace = true

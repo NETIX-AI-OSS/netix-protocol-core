@@ -14,6 +14,17 @@ license = "Apache-2.0"
 rust-version = "1.95"
 repository = "https://github.com/NETIX-AI-OSS/netix-protocol-core"
 
+[workspace.lints.rust]
+# `kani` and `coverage_nightly` are set by CI verification/coverage runs; declare
+# them so `unexpected_cfgs` stays quiet under `-D warnings` on normal builds.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(coverage_nightly)'] }
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "warn"
+
 [workspace.dependencies]
 # Shared third-party deps (versions tracked from the original tools).
 anyhow = "1.0"

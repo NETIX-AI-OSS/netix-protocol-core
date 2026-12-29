@@ -23,3 +23,6 @@ crossterm = "0.29"
 
 [dev-dependencies]
 toml = { workspace = true }
+
+[lints]
+workspace = true

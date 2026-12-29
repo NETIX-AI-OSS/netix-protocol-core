@@ -1,5 +1,6 @@
 //! Loopback: the BACnet republish adapter discovers, browses, and polls the BACnet simulator adapter and decodes live values end-to-end.
 #![cfg(all(feature = "sim", feature = "republish"))]
+#![allow(clippy::unwrap_used)]
 
 use std::sync::Arc;
 use std::time::Duration;

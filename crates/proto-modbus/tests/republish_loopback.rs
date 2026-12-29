@@ -1,5 +1,6 @@
 //! Loopback: the Modbus republish adapter polls the Modbus simulator adapter and decodes live values end-to-end.
 #![cfg(all(feature = "sim", feature = "republish"))]
+#![allow(clippy::unwrap_used)]
 
 use std::sync::Arc;
 use std::time::Duration;

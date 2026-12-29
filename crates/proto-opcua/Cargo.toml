@@ -40,3 +40,6 @@ required-features = ["sim", "republish"]
 [[test]]
 name = "secured_loopback"
 required-features = ["sim", "republish"]
+
+[lints]
+workspace = true
