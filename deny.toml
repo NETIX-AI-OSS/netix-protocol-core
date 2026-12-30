@@ -9,15 +9,13 @@ ignore = [
     "RUSTSEC-2025-0134", # rustls-pemfile, unmaintained
     "RUSTSEC-2026-0192", # ttf-parser (via iced GUI), unmaintained
     "RUSTSEC-2026-0206", # rustybuzz (via iced GUI), unmaintained
-    "RUSTSEC-2026-0543", # chrono, unmaintained (no vulnerability): async-opcua and bacnet-rs depend on it transitively; direct uses migrated to jiff
+    "RUSTSEC-2026-0543", # chrono, unmaintained (no vulnerability): bacnet-rs depends on it transitively; direct uses migrated to jiff
     # D-Bus split crates are unmaintained; iced still uses zbus 5 and no
     # compatible replacement is released. Keep the existing transitive-only policy.
     "RUSTSEC-2026-0371", # zbus_names (via iced/window_clipboard)
     "RUSTSEC-2026-0370", # zvariant (via iced/window_clipboard)
     "RUSTSEC-2026-0372", # zvariant_derive (via iced/window_clipboard)
     # Transitive vulnerabilities pinned by upstream (not directly upgradable):
-    "RUSTSEC-2026-0194", # quick-xml DoS (via async-opcua), trusted-input path
-    "RUSTSEC-2026-0195", # quick-xml DoS (via async-opcua), trusted-input path
     "RUSTSEC-2026-0049", # rustls-webpki CRL matching, awaiting rustls bump
     "RUSTSEC-2026-0098", # rustls-webpki URI name constraints, awaiting bump
     "RUSTSEC-2026-0099", # rustls-webpki wildcard name constraints, awaiting bump
@@ -35,7 +33,7 @@ allow = [
     "ISC",
     "Unicode-3.0",
     "Zlib",
-    # MPL-2.0 (async-opcua) is copyleft, confined to proto-opcua; see NOTICE.
+    # MPL-2.0 is required transitively by option-ext (via directories -> dirs-sys).
     "MPL-2.0",
     # Permissive / public-domain licenses on transitive dependencies.
     "BSL-1.0",  # Boost (e.g. ryu, xml-rs deps)

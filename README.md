@@ -19,7 +19,6 @@ crates/
   proto-bacnet       BACnet/IP adapter   (features: sim, republish)   [reference implementation]
   proto-modbus       Modbus TCP adapter  (features: sim, republish)
   proto-obix         oBIX 1.1 driver & adapter (features: sim, republish)
-  proto-opcua        OPC UA adapter      (features: sim, republish)   [uses async-opcua, MPL-2.0]
 ```
 
 Protocols are **compile-time trait adapters**. Each `proto-<x>` crate implements
@@ -41,7 +40,7 @@ tag (the resolved commit is recorded in their own `Cargo.lock`):
 ```toml
 [dependencies]
 sim-core     = { git = "https://github.com/NETIX-AI-OSS/netix-protocol-core", tag = "v0.1.8-core" }
-proto-opcua  = { git = "https://github.com/NETIX-AI-OSS/netix-protocol-core", tag = "v0.1.8-core", features = ["sim"] }
+proto-modbus = { git = "https://github.com/NETIX-AI-OSS/netix-protocol-core", tag = "v0.1.8-core", features = ["sim"] }
 ```
 
 The republisher additionally re-applies the patched `bacnet-transport` (see
@@ -54,11 +53,9 @@ cargo test -p proto-api -p sim-core -p republish-core
 cargo test -p proto-bacnet --features sim
 cargo test -p proto-modbus --features sim,republish   # Modbus republisher↔simulator loopback
 cargo test -p proto-obix   --features sim,republish   # oBIX republisher↔simulator loopback
-cargo test -p proto-opcua  --features sim,republish   # OPC UA republisher↔simulator loopback
 ```
 
 ## Licensing
 
-Apache-2.0 (see `LICENSE`). The OPC UA adapter depends on `async-opcua`
-(MPL-2.0) and the BACnet adapter vendors a patched `bacnet-transport` (MIT);
-see `NOTICE`.
+Apache-2.0 (see `LICENSE`). The BACnet adapter vendors a patched
+`bacnet-transport` (MIT); see `NOTICE`.
